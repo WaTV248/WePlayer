@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -250,6 +252,94 @@ private fun ChannelMonogram(name: String, darkText: Boolean) {
 }
 
 @Composable
+fun ProgramArtworkBox(
+    iconUrl: String,
+    programTitle: String,
+    channel: Channel?,
+    enableOnlineFallback: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val fallbackUrl = remember(channel?.logoUrl, channel?.onlineFallbackLogoUrl, enableOnlineFallback) {
+        when {
+            channel == null -> ""
+            channel.logoUrl.isNotBlank() -> channel.logoUrl
+            enableOnlineFallback && channel.onlineFallbackLogoUrl.isNotBlank() -> channel.onlineFallbackLogoUrl
+            else -> ""
+        }
+    }
+    val effectiveImage = iconUrl.ifBlank { fallbackUrl }
+
+    Box(
+        modifier = modifier
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        SlateSurfaceElevated,
+                        SlateCanvas
+                    )
+                )
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (effectiveImage.isNotBlank()) {
+            SubcomposeAsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(effectiveImage)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = "Gambar program $programTitle",
+                contentScale = if (iconUrl.isNotBlank()) ContentScale.Crop else ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (iconUrl.isBlank()) Modifier.padding(14.dp) else Modifier),
+                error = {
+                    ProgramArtworkFallback(programTitle = programTitle, channelName = channel?.name.orEmpty())
+                },
+                loading = {
+                    ProgramArtworkFallback(programTitle = programTitle, channelName = channel?.name.orEmpty())
+                }
+            )
+        } else {
+            ProgramArtworkFallback(programTitle = programTitle, channelName = channel?.name.orEmpty())
+        }
+    }
+}
+
+@Composable
+private fun ProgramArtworkFallback(
+    programTitle: String,
+    channelName: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        if (channelName.isNotBlank()) {
+            Text(
+                text = channelName,
+                style = MaterialTheme.typography.labelMedium,
+                color = SteelBright,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+        Text(
+            text = programTitle.ifBlank { "Jadwal Acara" },
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = TextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
 fun AppTopBar(
     currentDestination: AppDestination,
     recordingState: ActiveRecordingState,
@@ -271,15 +361,16 @@ fun AppTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (isCompact) 2.dp else 8.dp),
-                modifier = Modifier.weight(1f, fill = false)
+                horizontalArrangement = Arrangement.spacedBy(if (isCompact) 2.dp else 6.dp),
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .horizontalScroll(rememberScrollState())
             ) {
                 TopBarNavIcon(
                     icon = Icons.Default.Search,
@@ -346,14 +437,56 @@ fun AppTopBar(
                     onClick = onOpenSettings
                 )
                 if (showOrientationToggle) {
-                    TopBarNavIcon(
-                        icon = if (isLandscapeLocked) Icons.Default.StayCurrentLandscape else Icons.Default.ScreenRotation,
-                        label = if (isLandscapeLocked) "Mode Landscape Aktif" else "Aktifkan Mode Landscape",
-                        isActive = isLandscapeLocked,
-                        activeTint = activeTint,
-                        testTag = "top_landscape_toggle",
-                        onClick = onToggleLandscape
-                    )
+                    if (isCompact) {
+                        TopBarNavIcon(
+                            icon = if (isLandscapeLocked) Icons.Default.StayCurrentLandscape else Icons.Default.ScreenRotation,
+                            label = "Landscape",
+                            isActive = isLandscapeLocked,
+                            activeTint = activeTint,
+                            testTag = "top_landscape_toggle",
+                            onClick = onToggleLandscape
+                        )
+                    } else {
+                        var landscapeFocused by remember { mutableStateOf(false) }
+                        Surface(
+                            color = when {
+                                landscapeFocused -> activeTint.copy(alpha = 0.30f)
+                                isLandscapeLocked -> activeTint.copy(alpha = 0.20f)
+                                else -> Color.White.copy(alpha = 0.08f)
+                            },
+                            border = BorderStroke(
+                                width = if (landscapeFocused || isLandscapeLocked) 1.5.dp else 1.dp,
+                                color = if (landscapeFocused || isLandscapeLocked) activeTint else DividerSubtle
+                            ),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .onFocusChanged { landscapeFocused = it.isFocused }
+                                .focusable()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onToggleLandscape)
+                                .testTag("top_landscape_toggle")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isLandscapeLocked) Icons.Default.StayCurrentLandscape else Icons.Default.ScreenRotation,
+                                    contentDescription = "Mode Landscape",
+                                    tint = if (isLandscapeLocked || landscapeFocused) activeTint else TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Landscape",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isLandscapeLocked || landscapeFocused) activeTint else TextSecondary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -421,7 +554,7 @@ private fun TopBarNavIcon(
                 }
             )
             .border(
-                width = if (focused) 1.5.dp else 0.dp,
+                width = if (focused) 2.dp else 0.dp,
                 color = if (focused) activeTint else Color.Transparent,
                 shape = RoundedCornerShape(8.dp)
             )
@@ -447,12 +580,17 @@ fun FocusableRowItem(
 ) {
     var focused by remember { mutableStateOf(false) }
     val highlight = if (useAmberAccent) AmberFocus else SteelFocus
+    val ring = if (useAmberAccent) AmberBright else SteelBright
     val bg = when {
-        focused -> highlight.copy(alpha = 0.65f)
-        selected -> SteelFocus.copy(alpha = 0.38f)
+        focused -> highlight.copy(alpha = 0.72f)
+        selected -> SteelFocus.copy(alpha = 0.42f)
         else -> Color.Transparent
     }
-    val border = if (focused) BorderStroke(1.5.dp, Color.White.copy(alpha = 0.7f)) else null
+    val border = when {
+        focused -> BorderStroke(2.dp, ring)
+        selected -> BorderStroke(1.dp, Color.White.copy(alpha = 0.25f))
+        else -> null
+    }
 
     Surface(
         modifier = modifier
@@ -464,7 +602,7 @@ fun FocusableRowItem(
             .then(if (testTag.isNotBlank()) Modifier.testTag(testTag) else Modifier),
         color = bg,
         border = border,
-        shape = RoundedCornerShape(6.dp)
+        shape = RoundedCornerShape(8.dp)
     ) {
         content()
     }

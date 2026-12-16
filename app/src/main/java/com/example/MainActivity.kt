@@ -1,28 +1,41 @@
 package com.example
 
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
+import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +46,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,16 +57,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.AppOrientationMode
 import com.example.data.model.Channel
+import com.example.data.model.RemoteAction
 import com.example.data.model.VisualStylePreset
 import com.example.ui.AppDestination
 import com.example.ui.MainViewModel
@@ -67,12 +89,18 @@ import com.example.ui.screens.MediaLibraryScreen
 import com.example.ui.screens.MultiScreenScreen
 import com.example.ui.screens.SettingsDrawerOverlay
 import com.example.ui.screens.SettingsSection
+import com.example.ui.theme.AmberBright
+import com.example.ui.theme.AmberFocus
 import com.example.ui.theme.CrimsonLive
 import com.example.ui.theme.LayarTvTheme
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
 class MainActivity : ComponentActivity() {
+
+    private val mainViewModel: MainViewModel by viewModels()
+    private val isInPipState = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
@@ -83,23 +111,111 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        hideSystemStatusBar()
+
         setContent {
-            LayarTvAppRoot()
+            LayarTvAppRoot(
+                viewModel = mainViewModel,
+                isInPipMode = isInPipState.value,
+                onRequestPip = { enterPipSafely() }
+            )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            hideSystemStatusBar()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            isInPipState.value = isInPictureInPictureMode
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            isInPictureInPictureMode
+        } else {
+            isInPipState.value
+        }
+        if (!inPip && !isChangingConfigurations) {
+            mainViewModel.stopAllPlayback()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipState.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            hideSystemStatusBar()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        val dest = mainViewModel.currentDestination.value
+        val ch = mainViewModel.selectedChannel.value
+        if (dest == AppDestination.FULLSCREEN_PLAYER && ch?.isRadio != true) {
+            enterPipSafely()
+        }
+    }
+
+    private fun hideSystemStatusBar() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    private fun enterPipSafely() {
+        val result = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } else {
+                @Suppress("DEPRECATION")
+                enterPictureInPictureMode()
+                true
+            }
+        }
+        if (result.isFailure || result.getOrDefault(false) == false) {
+            mainViewModel.postBanner("Mode Picture-in-Picture tidak tersedia pada perangkat ini")
         }
     }
 }
 
 @Composable
 fun LayarTvAppRoot(
-    viewModel: MainViewModel = viewModel()
+    viewModel: MainViewModel = viewModel(),
+    isInPipMode: Boolean = false,
+    onRequestPip: () -> Unit = {}
 ) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val providers by viewModel.providers.collectAsStateWithLifecycle()
+    val providerNameMap by viewModel.providerNameMap.collectAsStateWithLifecycle()
     val channels by viewModel.allChannels.collectAsStateWithLifecycle()
     val epgPrograms by viewModel.epgPrograms.collectAsStateWithLifecycle()
     val recordings by viewModel.recordings.collectAsStateWithLifecycle()
     val currentDest by viewModel.currentDestination.collectAsStateWithLifecycle()
     val selectedChannel by viewModel.selectedChannel.collectAsStateWithLifecycle()
+    val showChannelScheduleOverlay by viewModel.showChannelScheduleOverlay.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsDrawer.collectAsStateWithLifecycle()
     val showSearch by viewModel.showSearchDialog.collectAsStateWithLifecycle()
@@ -127,6 +243,7 @@ fun LayarTvAppRoot(
     LaunchedEffect(isTvDevice, settings.orientationMode, currentDest, selectedChannel?.isRadio) {
         val targetOrientation = when {
             isTvDevice -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            currentDest == AppDestination.MULTI_SCREEN -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             currentDest == AppDestination.FULLSCREEN_PLAYER && selectedChannel?.isRadio != true ->
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             settings.orientationMode == AppOrientationMode.LANDSCAPE ->
@@ -152,191 +269,283 @@ fun LayarTvAppRoot(
     val deviceCodecs = remember { viewModel.queryDeviceCodecs() }
 
     BackHandler(
-        enabled = showSettings || showSearch || currentDest != AppDestination.HOME
+        enabled = !isInPipMode && (showSettings || showSearch || currentDest != AppDestination.HOME)
     ) {
         viewModel.navigateBack()
     }
 
     LayarTvTheme(useAmberAccent = useAmber) {
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .onKeyEvent { keyEvent ->
+                    if (keyEvent.type == KeyEventType.KeyDown && !showSettings && !showSearch && !isInPipMode) {
+                        val code = keyEvent.nativeKeyEvent.keyCode
+                        val matched = settings.remoteMappings.values.firstOrNull {
+                            it.keyCode == code && it.action != RemoteAction.NONE
+                        }
+                        if (matched != null) {
+                            when (matched.action) {
+                                RemoteAction.CH_NEXT -> {
+                                    viewModel.chStep(1)
+                                    true
+                                }
+                                RemoteAction.CH_PREV -> {
+                                    viewModel.chStep(-1)
+                                    true
+                                }
+                                RemoteAction.PLAY_PAUSE -> {
+                                    viewModel.mainPlayer.togglePlayPause()
+                                    true
+                                }
+                                RemoteAction.TOGGLE_RECORD -> {
+                                    viewModel.toggleRecordCurrent()
+                                    true
+                                }
+                                RemoteAction.ENTER_PIP -> {
+                                    if (currentDest == AppDestination.FULLSCREEN_PLAYER) {
+                                        onRequestPip()
+                                    } else if (selectedChannel != null) {
+                                        viewModel.requestChannelPlayback(selectedChannel!!, goFullscreen = true)
+                                        onRequestPip()
+                                    }
+                                    true
+                                }
+                                RemoteAction.OPEN_MULTISCREEN -> {
+                                    viewModel.navigateTo(AppDestination.MULTI_SCREEN)
+                                    true
+                                }
+                                RemoteAction.OPEN_EPG -> {
+                                    if (currentDest == AppDestination.FULLSCREEN_PLAYER) {
+                                        viewModel.openChannelScheduleFromPlayer()
+                                    } else {
+                                        viewModel.navigateTo(AppDestination.EPG)
+                                    }
+                                    true
+                                }
+                                RemoteAction.SWITCH_AUDIO_LR -> {
+                                    viewModel.cycleAudioChannelMode()
+                                    true
+                                }
+                                RemoteAction.OPEN_MENU -> {
+                                    initialSettingsSection = SettingsSection.ROOT
+                                    viewModel.setSettingsDrawerOpen(true)
+                                    true
+                                }
+                                RemoteAction.OPEN_TELETEXT -> {
+                                    viewModel.mainPlayer.setTeletextOpen(true)
+                                    true
+                                }
+                                RemoteAction.TOGGLE_OSD, RemoteAction.NONE -> false
+                            }
+                        } else false
+                    } else false
+                }
+        ) {
             val isCompact = maxWidth < 600.dp
 
             MarbleAppBackdrop(preset = settings.visualStyle) {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    if (currentDest == AppDestination.FULLSCREEN_PLAYER) {
-                        val currentProg = selectedChannel?.let { viewModel.currentProgramFor(it) }
-                        val upcomingList = selectedChannel?.let { viewModel.upcomingProgramsFor(it) } ?: emptyList()
-                        val nextProg = selectedChannel?.let {
-                            val now = System.currentTimeMillis()
-                            upcomingList.firstOrNull {
-                                it.id != currentProg?.id && it.startTimeMs >= (currentProg?.endTimeMs ?: now)
+                    when (currentDest) {
+                        AppDestination.FULLSCREEN_PLAYER -> {
+                            val currentProg = selectedChannel?.let { viewModel.currentProgramFor(it) }
+                            val upcomingList = selectedChannel?.let { viewModel.upcomingProgramsFor(it) } ?: emptyList()
+                            val nextProg = selectedChannel?.let {
+                                val now = System.currentTimeMillis()
+                                upcomingList.firstOrNull {
+                                    it.id != currentProg?.id && it.startTimeMs >= (currentProg?.endTimeMs ?: now)
+                                }
                             }
-                        }
-                        FullscreenPlayerScreen(
-                            channel = selectedChannel,
-                            playingRecording = playingRecording,
-                            allChannels = channels,
-                            playerInstance = viewModel.mainPlayer,
-                            settings = settings,
-                            aspectRatioMode = aspectRatio,
-                            activeDecoder = activeDecoder,
-                            recordingState = recordingState,
-                            currentProgram = currentProg,
-                            nextProgram = nextProg,
-                            upcomingPrograms = upcomingList,
-                            onBack = { viewModel.navigateBack() },
-                            onSelectChannel = { ch -> viewModel.requestChannelPlayback(ch, goFullscreen = true) },
-                            onSelectAspectRatio = viewModel::setAspectRatio,
-                            onSwitchDecoder = viewModel::switchDecoder,
-                            onSelectAudioChannelMode = viewModel::setAudioChannelMode,
-                            onToggleRecord = viewModel::toggleRecordCurrent,
-                            onOpenExternalPlayer = viewModel::openExternalPlayer,
-                            onOpenEpg = { viewModel.navigateTo(AppDestination.EPG) },
-                            onOpenSettings = {
-                                initialSettingsSection = SettingsSection.ROOT
-                                viewModel.setSettingsDrawerOpen(true)
-                            }
-                        )
-                    } else {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            AppTopBar(
-                                currentDestination = currentDest,
+                            val channelSchedulePrograms = selectedChannel?.let { viewModel.programsForChannel(it) } ?: emptyList()
+                            FullscreenPlayerScreen(
+                                channel = selectedChannel,
+                                playingRecording = playingRecording,
+                                allChannels = channels,
+                                playerInstance = viewModel.mainPlayer,
+                                settings = settings,
+                                aspectRatioMode = aspectRatio,
+                                activeDecoder = activeDecoder,
                                 recordingState = recordingState,
-                                useAmberAccent = useAmber,
-                                isCompact = isCompact,
-                                showOrientationToggle = !isTvDevice,
-                                isLandscapeLocked = settings.orientationMode == AppOrientationMode.LANDSCAPE,
-                                onToggleLandscape = {
-                                    val nextMode = if (settings.orientationMode == AppOrientationMode.LANDSCAPE) {
-                                        AppOrientationMode.AUTO
-                                    } else {
-                                        AppOrientationMode.LANDSCAPE
-                                    }
-                                    viewModel.updateSettings { it.copy(orientationMode = nextMode) }
-                                },
-                                onNavigate = { dest -> viewModel.navigateTo(dest) },
-                                onOpenSearch = { viewModel.setSearchDialogOpen(true) },
+                                currentProgram = currentProg,
+                                nextProgram = nextProg,
+                                upcomingPrograms = upcomingList,
+                                channelPrograms = channelSchedulePrograms,
+                                showChannelSchedule = showChannelScheduleOverlay,
+                                isInPipMode = isInPipMode,
+                                onEnterPip = onRequestPip,
+                                onBack = { viewModel.navigateBack() },
+                                onSelectChannel = { ch -> viewModel.requestChannelPlayback(ch, goFullscreen = true) },
+                                onSelectAspectRatio = viewModel::setAspectRatio,
+                                onSwitchDecoder = viewModel::switchDecoder,
+                                onSelectAudioChannelMode = viewModel::setAudioChannelMode,
+                                onToggleRecord = viewModel::toggleRecordCurrent,
+                                onOpenExternalPlayer = viewModel::openExternalPlayer,
+                                onOpenChannelSchedule = { viewModel.openChannelScheduleFromPlayer() },
+                                onCloseChannelSchedule = { viewModel.closeChannelScheduleFromPlayer() },
                                 onOpenSettings = {
                                     initialSettingsSection = SettingsSection.ROOT
                                     viewModel.setSettingsDrawerOpen(true)
-                                },
-                                onStopRecording = { viewModel.toggleRecordCurrent() }
+                                }
                             )
+                        }
 
-                            Box(modifier = Modifier.weight(1f)) {
-                                when (currentDest) {
-                                    AppDestination.HOME -> {
-                                        HomeScreen(
-                                            tvCount = tvChannels.size,
-                                            radioCount = radioChannels.size,
-                                            epgCount = epgPrograms.size,
-                                            recordingCount = recordings.size,
-                                            useAmberAccent = useAmber,
-                                            onNavigate = { viewModel.navigateTo(it) },
-                                            onOpenSearch = { viewModel.setSearchDialogOpen(true) },
-                                            onOpenSettings = {
-                                                initialSettingsSection = SettingsSection.ROOT
-                                                viewModel.setSettingsDrawerOpen(true)
-                                            }
-                                        )
+                        AppDestination.MULTI_SCREEN -> {
+                            // Full-screen Multi-Screen mosaic without top header bar (Spec #6)
+                            MultiScreenScreen(
+                                layout = multiLayout,
+                                slots = multiSlots,
+                                players = viewModel.multiPlayers,
+                                allChannels = channels,
+                                settings = settings,
+                                onBack = { viewModel.navigateBack() },
+                                onSelectLayout = viewModel::setMultiScreenLayout,
+                                onAssignChannel = viewModel::assignMultiSlotChannel,
+                                onAddNextChannel = viewModel::addChannelToNextEmptyMultiSlot,
+                                onToggleMute = viewModel::toggleMultiSlotMute,
+                                onSetAudioMode = viewModel::setMultiSlotAudioMode,
+                                onClearSlot = viewModel::clearMultiSlot,
+                                onExpandFullscreen = { ch ->
+                                    viewModel.requestChannelPlayback(ch, true)
+                                }
+                            )
+                        }
+
+                        else -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+                            ) {
+                                AppTopBar(
+                                    currentDestination = currentDest,
+                                    recordingState = recordingState,
+                                    useAmberAccent = useAmber,
+                                    isCompact = isCompact,
+                                    showOrientationToggle = !isTvDevice,
+                                    isLandscapeLocked = settings.orientationMode == AppOrientationMode.LANDSCAPE,
+                                    onToggleLandscape = {
+                                        val nextMode = if (settings.orientationMode == AppOrientationMode.LANDSCAPE) {
+                                            AppOrientationMode.AUTO
+                                        } else {
+                                            AppOrientationMode.LANDSCAPE
+                                        }
+                                        viewModel.updateSettings { it.copy(orientationMode = nextMode) }
+                                    },
+                                    onNavigate = { dest -> viewModel.navigateTo(dest) },
+                                    onOpenSearch = { viewModel.setSearchDialogOpen(true) },
+                                    onOpenSettings = {
+                                        initialSettingsSection = SettingsSection.ROOT
+                                        viewModel.setSettingsDrawerOpen(true)
+                                    },
+                                    onStopRecording = { viewModel.toggleRecordCurrent() }
+                                )
+
+                                Box(modifier = Modifier.weight(1f)) {
+                                    when (currentDest) {
+                                        AppDestination.HOME -> {
+                                            HomeScreen(
+                                                tvCount = tvChannels.size,
+                                                radioCount = radioChannels.size,
+                                                epgCount = epgPrograms.size,
+                                                recordingCount = recordings.size,
+                                                useAmberAccent = useAmber,
+                                                onNavigate = { viewModel.navigateTo(it) },
+                                                onOpenSearch = { viewModel.setSearchDialogOpen(true) },
+                                                onOpenSettings = {
+                                                    initialSettingsSection = SettingsSection.ROOT
+                                                    viewModel.setSettingsDrawerOpen(true)
+                                                }
+                                            )
+                                        }
+
+                                        AppDestination.LIVE_TV -> {
+                                            LiveChannelsScreen(
+                                                isRadioScreen = false,
+                                                channels = channels,
+                                                providerNames = providerNameMap,
+                                                selectedChannel = selectedChannel,
+                                                selectedCategory = selectedCategory,
+                                                settings = settings,
+                                                currentProgramLookup = { ch -> viewModel.currentProgramFor(ch) },
+                                                upcomingLookup = { ch -> viewModel.upcomingProgramsFor(ch) },
+                                                isChannelLocked = { ch -> viewModel.isChannelLocked(ch) },
+                                                onSelectCategory = viewModel::selectCategory,
+                                                onChannelClick = { ch ->
+                                                    viewModel.requestChannelPlayback(ch, goFullscreen = true)
+                                                },
+                                                onOpenSchedule = { ch ->
+                                                    viewModel.openChannelSchedule(ch)
+                                                },
+                                                onToggleFavorite = viewModel::toggleFavorite,
+                                                onOpenProviders = {
+                                                    initialSettingsSection = SettingsSection.PEMBERI
+                                                    viewModel.setSettingsDrawerOpen(true)
+                                                }
+                                            )
+                                        }
+
+                                        AppDestination.RADIO -> {
+                                            LiveChannelsScreen(
+                                                isRadioScreen = true,
+                                                channels = channels,
+                                                providerNames = providerNameMap,
+                                                selectedChannel = selectedChannel,
+                                                selectedCategory = selectedCategory,
+                                                settings = settings,
+                                                currentProgramLookup = { ch -> viewModel.currentProgramFor(ch) },
+                                                upcomingLookup = { ch -> viewModel.upcomingProgramsFor(ch) },
+                                                isChannelLocked = { ch -> viewModel.isChannelLocked(ch) },
+                                                onSelectCategory = viewModel::selectCategory,
+                                                onChannelClick = { ch ->
+                                                    viewModel.requestChannelPlayback(ch, goFullscreen = true)
+                                                },
+                                                onOpenSchedule = { ch ->
+                                                    viewModel.openChannelSchedule(ch)
+                                                },
+                                                onToggleFavorite = viewModel::toggleFavorite,
+                                                onOpenProviders = {
+                                                    initialSettingsSection = SettingsSection.PEMBERI
+                                                    viewModel.setSettingsDrawerOpen(true)
+                                                }
+                                            )
+                                        }
+
+                                        AppDestination.EPG -> {
+                                            EpgScheduleScreen(
+                                                channels = channels,
+                                                programs = epgPrograms,
+                                                settings = settings,
+                                                matchesChannel = viewModel::matchesEpgChannel,
+                                                onTuneChannel = { ch ->
+                                                    viewModel.requestChannelPlayback(ch, true)
+                                                }
+                                            )
+                                        }
+
+                                        AppDestination.MEDIA -> {
+                                            MediaLibraryScreen(
+                                                recordings = recordings,
+                                                settings = settings,
+                                                onScanFolders = { viewModel.scanRecordingFolders(silent = false) },
+                                                onOpenStorageSettings = {
+                                                    initialSettingsSection = SettingsSection.PERPUSTAKAAN_MEDIA
+                                                    viewModel.setSettingsDrawerOpen(true)
+                                                },
+                                                onPlayRecording = viewModel::playRecording,
+                                                onDeleteRecording = viewModel::deleteRecording
+                                            )
+                                        }
+
+                                        AppDestination.FULLSCREEN_PLAYER,
+                                        AppDestination.MULTI_SCREEN -> {}
                                     }
-
-                                    AppDestination.LIVE_TV -> {
-                                        LiveChannelsScreen(
-                                            isRadioScreen = false,
-                                            channels = channels,
-                                            selectedChannel = selectedChannel,
-                                            selectedCategory = selectedCategory,
-                                            settings = settings,
-                                            playerInstance = viewModel.mainPlayer,
-                                            aspectRatioMode = aspectRatio,
-                                            recordingState = recordingState,
-                                            currentProgramLookup = { ch -> viewModel.currentProgramFor(ch) },
-                                            upcomingLookup = { ch -> viewModel.upcomingProgramsFor(ch) },
-                                            isChannelLocked = { ch -> viewModel.isChannelLocked(ch) },
-                                            onSelectCategory = viewModel::selectCategory,
-                                            onChannelClick = { ch, fullscreen ->
-                                                viewModel.requestChannelPlayback(ch, fullscreen)
-                                            },
-                                            onToggleFavorite = viewModel::toggleFavorite,
-                                            onToggleRecord = viewModel::toggleRecordCurrent,
-                                            onOpenProviders = {
-                                                initialSettingsSection = SettingsSection.PEMBERI
-                                                viewModel.setSettingsDrawerOpen(true)
-                                            }
-                                        )
-                                    }
-
-                                    AppDestination.RADIO -> {
-                                        LiveChannelsScreen(
-                                            isRadioScreen = true,
-                                            channels = channels,
-                                            selectedChannel = selectedChannel,
-                                            selectedCategory = selectedCategory,
-                                            settings = settings,
-                                            playerInstance = viewModel.mainPlayer,
-                                            aspectRatioMode = aspectRatio,
-                                            recordingState = recordingState,
-                                            currentProgramLookup = { ch -> viewModel.currentProgramFor(ch) },
-                                            upcomingLookup = { ch -> viewModel.upcomingProgramsFor(ch) },
-                                            isChannelLocked = { ch -> viewModel.isChannelLocked(ch) },
-                                            onSelectCategory = viewModel::selectCategory,
-                                            onChannelClick = { ch, fullscreen ->
-                                                viewModel.requestChannelPlayback(ch, fullscreen)
-                                            },
-                                            onToggleFavorite = viewModel::toggleFavorite,
-                                            onToggleRecord = viewModel::toggleRecordCurrent,
-                                            onOpenProviders = {
-                                                initialSettingsSection = SettingsSection.PEMBERI
-                                                viewModel.setSettingsDrawerOpen(true)
-                                            }
-                                        )
-                                    }
-
-                                    AppDestination.EPG -> {
-                                        EpgScheduleScreen(
-                                            channels = channels,
-                                            programs = epgPrograms,
-                                            settings = settings,
-                                            onTuneChannel = { ch -> viewModel.requestChannelPlayback(ch, true) }
-                                        )
-                                    }
-
-                                    AppDestination.MULTI_SCREEN -> {
-                                        MultiScreenScreen(
-                                            layout = multiLayout,
-                                            slots = multiSlots,
-                                            players = viewModel.multiPlayers,
-                                            allChannels = channels,
-                                            settings = settings,
-                                            onSelectLayout = viewModel::setMultiScreenLayout,
-                                            onAssignChannel = viewModel::assignMultiSlotChannel,
-                                            onToggleMute = viewModel::toggleMultiSlotMute,
-                                            onSetAudioMode = viewModel::setMultiSlotAudioMode,
-                                            onClearSlot = viewModel::clearMultiSlot,
-                                            onExpandFullscreen = { ch ->
-                                                viewModel.requestChannelPlayback(ch, true)
-                                            }
-                                        )
-                                    }
-
-                                    AppDestination.MEDIA -> {
-                                        MediaLibraryScreen(
-                                            recordings = recordings,
-                                            settings = settings,
-                                            onPlayRecording = viewModel::playRecording,
-                                            onDeleteRecording = viewModel::deleteRecording
-                                        )
-                                    }
-
-                                    AppDestination.FULLSCREEN_PLAYER -> {}
                                 }
                             }
                         }
                     }
 
                     // Global Settings Drawer Overlay
-                    if (showSettings) {
+                    if (showSettings && !isInPipMode) {
                         SettingsDrawerOverlay(
                             initialSection = initialSettingsSection,
                             settings = settings,
@@ -353,6 +562,7 @@ fun LayarTvAppRoot(
                             onAddM3uUrl = viewModel::addM3uUrl,
                             onImportLocalM3u = viewModel::importLocalM3u,
                             onRefreshProvider = viewModel::refreshProvider,
+                            onRefreshAllProviders = viewModel::refreshAllProviders,
                             onToggleProvider = viewModel::toggleProvider,
                             onDeleteProvider = viewModel::deleteProvider,
                             onRunBlindSearch = viewModel::runBlindSearch,
@@ -360,12 +570,14 @@ fun LayarTvAppRoot(
                             onImportXmltvUrl = viewModel::importXmltvUrl,
                             onImportXmltvUri = viewModel::importXmltvUri,
                             onClearEpg = viewModel::clearEpgCache,
-                            onPickExternalRecordingTree = viewModel::setExternalRecordingFolder
+                            onPickInternalRecordingTree = viewModel::setInternalRecordingFolder,
+                            onPickExternalRecordingTree = viewModel::setExternalRecordingFolder,
+                            onScanRecordingFolders = { viewModel.scanRecordingFolders(silent = false) }
                         )
                     }
 
                     // Global Video / Channel Search Dialog
-                    if (showSearch) {
+                    if (showSearch && !isInPipMode) {
                         SearchChannelsDialog(
                             query = searchQuery,
                             channels = channels,
@@ -381,23 +593,27 @@ fun LayarTvAppRoot(
                         )
                     }
 
-                    // Parental Lock PIN Gate Dialog (Spec 11)
-                    pendingPinChannel?.let { lockedChannel ->
-                        val prog = viewModel.currentProgramFor(lockedChannel)
-                        ParentalPinDialog(
-                            channel = lockedChannel,
-                            ageRating = prog?.ageRating ?: settings.parentalMinAgeRating,
-                            onVerifyPin = viewModel::submitParentalPin,
-                            onDismiss = viewModel::dismissParentalPrompt
-                        )
+                    // Parental Lock PIN Gate Dialog
+                    if (!isInPipMode) {
+                        pendingPinChannel?.let { lockedChannel ->
+                            val prog = viewModel.currentProgramFor(lockedChannel)
+                            ParentalPinDialog(
+                                channel = lockedChannel,
+                                ageRating = prog?.ageRating ?: settings.parentalMinAgeRating,
+                                onVerifyPin = viewModel::submitParentalPin,
+                                onDismiss = viewModel::dismissParentalPrompt
+                            )
+                        }
                     }
 
-                    SnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 16.dp)
-                    )
+                    if (!isInPipMode) {
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 16.dp)
+                        )
+                    }
                 }
             }
         }
@@ -440,33 +656,42 @@ private fun SearchChannelsDialog(
                 )
                 Spacer(Modifier.height(10.dp))
                 LazyColumn(
-                    modifier = Modifier.height(280.dp),
+                    modifier = Modifier.heightIn(min = 100.dp, max = 185.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     items(matches, key = { it.id }) { ch ->
-                        Row(
+                        var focused by remember { mutableStateOf(false) }
+                        Surface(
+                            color = if (focused) AmberFocus.copy(alpha = 0.65f) else Color.Transparent,
+                            border = if (focused) BorderStroke(1.5.dp, AmberBright) else null,
+                            shape = RoundedCornerShape(6.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onFocusChanged { focused = it.isFocused }
+                                .focusable()
                                 .clickable { onSelectChannel(ch) }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            ChannelLogoBox(
-                                channel = ch,
-                                showWhiteBox = showWhiteBox,
-                                showChannelNumber = showChNum,
-                                enableOnlineFallback = onlineLogoFallback,
-                                width = 56.dp,
-                                height = 44.dp
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column {
-                                Text(ch.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                                Text(
-                                    if (ch.isRadio) "Radio • ${ch.groupTitle}" else ch.groupTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = TextSecondary
+                            Row(
+                                modifier = Modifier.padding(vertical = 4.dp, horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ChannelLogoBox(
+                                    channel = ch,
+                                    showWhiteBox = showWhiteBox,
+                                    showChannelNumber = showChNum,
+                                    enableOnlineFallback = onlineLogoFallback,
+                                    width = 56.dp,
+                                    height = 44.dp
                                 )
+                                Spacer(Modifier.width(10.dp))
+                                Column {
+                                    Text(ch.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                    Text(
+                                        if (ch.isRadio) "Radio • ${ch.groupTitle}" else ch.groupTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextSecondary
+                                    )
+                                }
                             }
                         }
                     }

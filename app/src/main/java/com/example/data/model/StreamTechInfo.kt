@@ -71,7 +71,37 @@ data class StreamTechInfo(
     val drmScheme: String = "Bebas Enkripsi (FTA)",
     val droppedFrames: Int = 0,
     val bufferedMs: Long = 0L,
-    val resolvedUrl: String = ""
+    val resolvedUrl: String = "",
+
+    // 19 Video technical fields (Spec #8)
+    val videoPid: String = "-",
+    val videoFormatVersion: String = "-",
+    val videoProfile: String = "-",
+    val videoLevel: String = "-",
+    val videoFormatSettings: String = "-",
+    val videoCodecId: String = "-",
+    val videoBitrateMode: String = "-",
+    val displayAspectRatio: String = "-",
+    val colorSpace: String = "-",
+    val chromaSubsampling: String = "-",
+    val bitDepth: String = "-",
+    val scanType: String = "-",
+    val scanOrder: String = "-",
+    val colorPrimaries: String = "-",
+    val transferCharacteristics: String = "-",
+    val matrixCoefficients: String = "-",
+
+    // 13 Audio technical fields (Spec #9)
+    val audioPid: String = "-",
+    val audioFormatInfo: String = "-",
+    val audioFormatVersion: String = "-",
+    val audioMuxingMode: String = "-",
+    val audioCodecId: String = "-",
+    val audioBitrateMode: String = "-",
+    val audioChannelLayout: String = "-",
+    val audioFrameRate: String = "-",
+    val audioCompressionMode: String = "-",
+    val audioDelayRelativeToVideo: String = "-"
 ) {
     val resolutionBadge: String
         get() = when {
@@ -106,6 +136,56 @@ data class StreamTechInfo(
 
     val audioBitrateBadge: String
         get() = formatBitrateNumeric(effectiveAudioBitrateBps)
+
+    val widthHeightFormatted: String
+        get() = if (width > 0 && height > 0) "$width × $height piksel" else "-"
+
+    val frameRateFormatted: String
+        get() = if (frameRate > 0f) String.format("%.3f fps", frameRate) else "-"
+
+    val sampleRateFormatted: String
+        get() = if (audioSampleRate > 0) String.format("%.1f kHz (%d Hz)", audioSampleRate / 1000f, audioSampleRate) else "-"
+
+    val audioChannelsFormatted: String
+        get() = if (audioChannels > 0) "$audioChannels channel (${audioChannelMode.shortLabel})" else "-"
+
+    val videoFormatShortBadge: String
+        get() {
+            val mime = videoCodec.lowercase()
+            val cid = videoCodecId.lowercase()
+            val ver = videoFormatVersion.lowercase()
+            return when {
+                mime.contains("hevc") || mime.contains("h265") || cid.contains("hvc") || cid.contains("hev") -> "HEVC"
+                mime.contains("avc") || mime.contains("h264") || cid.contains("avc") || cid == "27" -> "H.264"
+                mime.contains("av01") || mime.contains("av1") -> "AV1"
+                mime.contains("vp9") -> "VP9"
+                mime.contains("vp8") -> "VP8"
+                mime.contains("mpeg2") || ver.contains("version 2") || cid == "2" -> "MPEG-2"
+                mime.contains("mp4v") -> "MPEG-4"
+                else -> videoCodec.substringAfter("/").uppercase().ifBlank { "VIDEO" }
+            }
+        }
+
+    val audioFormatShortBadge: String
+        get() {
+            val mime = audioCodec.lowercase()
+            val info = audioFormatInfo.lowercase()
+            val cid = audioCodecId.lowercase()
+            return when {
+                mime.contains("eac3-joc") || info.contains("atmos") -> "Dolby Atmos"
+                mime.contains("ac4") -> "Dolby AC-4"
+                mime.contains("eac3") || mime.contains("ec-3") || info.contains("e-ac-3") -> "E-AC-3"
+                mime.contains("ac3") || info.contains("ac-3") || cid == "129" -> "AC-3"
+                mime.contains("mpeg-l2") || info.contains("layer ii") || info.contains("mp2") -> "MP2"
+                mime.contains("mpeg") && !mime.contains("mp4a") -> "MP3"
+                info.contains("he-aac") || cid.contains("mp4a.40.5") || cid.contains("mp4a.40.29") -> "HE-AAC"
+                info.contains("aac-lc") || mime.contains("mp4a") || mime.contains("aac") -> "AAC-LC"
+                mime.contains("vorbis") -> "OGG Vorbis"
+                mime.contains("opus") -> "Opus"
+                mime.contains("flac") -> "FLAC"
+                else -> audioCodec.substringAfter("/").uppercase().ifBlank { "AUDIO" }
+            }
+        }
 
     private fun formatBitrateNumeric(bps: Int): String {
         return when {

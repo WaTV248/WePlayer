@@ -5,25 +5,40 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.net.URI
 import java.security.MessageDigest
+
+data class NestedPlaylistRef(
+    val url: String,
+    val title: String = "",
+    val groupTitle: String = "",
+    val userAgent: String = "",
+    val referer: String = ""
+)
 
 data class M3uParseResult(
     val channels: List<Channel>,
-    val nestedPlaylistUrls: List<String>,
+    val nestedPlaylists: List<NestedPlaylistRef>,
     val epgUrls: List<String>
-)
+) {
+    val nestedPlaylistUrls: List<String>
+        get() = nestedPlaylists.map { it.url }
+}
 
 object M3uParser {
 
-    private val attrRegex = Regex("""([a-zA-Z0-9_-]+)\s*=\s*"([^"]*)"""")
+    // Supports double-quoted ("..."), single-quoted ('...'), and unquoted (val) attributes
+    private val attrRegex = Regex("""([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))""")
 
     fun parse(
         inputStream: InputStream,
         providerId: Long,
-        startingIndex: Int = 1
+        startingIndex: Int = 1,
+        baseUrl: String? = null,
+        defaultGroupTitle: String = ""
     ): M3uParseResult {
         val channels = mutableListOf<Channel>()
-        val nestedPlaylists = mutableListOf<String>()
+        val nestedPlaylists = mutableListOf<NestedPlaylistRef>()
         val epgUrls = linkedSetOf<String>()
 
         BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
@@ -37,23 +52,13 @@ object M3uParser {
 
             var rawLine: String?
             while (reader.readLine().also { rawLine = it } != null) {
-                val line = rawLine?.trim().orEmpty()
+                val line = rawLine?.trim()?.trimStart('\uFEFF').orEmpty()
                 if (line.isEmpty()) continue
 
                 when {
                     line.startsWith("#EXTM3U", ignoreCase = true) -> {
                         val attrs = parseAttributes(line)
-                        val rawTvgUrls = listOfNotNull(
-                            attrs["x-tvg-url"],
-                            attrs["url-tvg"],
-                            attrs["tvg-url"]
-                        )
-                        rawTvgUrls.forEach { combined ->
-                            combined.split(",", ";")
-                                .map { it.trim() }
-                                .filter { it.startsWith("http://") || it.startsWith("https://") }
-                                .forEach { epgUrls.add(it) }
-                        }
+                        collectEpgAttributes(attrs, baseUrl, epgUrls)
                     }
 
                     line.startsWith("#EXTINF:", ignoreCase = true) -> {
@@ -96,39 +101,62 @@ object M3uParser {
 
                     else -> {
                         // Stream URL or nested playlist URL
-                        val (cleanUrl, pipeHeaders) = splitPipeHeaders(line)
+                        val (rawStreamUrl, pipeHeaders) = splitPipeHeaders(line)
+                        val cleanUrl = resolveUrlIfPossible(rawStreamUrl, baseUrl)
                         val attrs = pendingExtInfLine?.let { parseAttributes(it) }.orEmpty()
+                        collectEpgAttributes(attrs, baseUrl, epgUrls)
+
                         val displayName = pendingExtInfLine
                             ?.let { extractDisplayName(it) }
                             ?.ifBlank { attrs["tvg-name"].orEmpty() }
                             ?.ifBlank { cleanUrl.substringAfterLast("/").substringBefore("?") }
-                            ?: cleanUrl.substringAfterLast("/")
+                            ?: cleanUrl.substringAfterLast("/").substringBefore("?")
 
-                        val typeAttr = attrs["type"].orEmpty()
-                        val isNestedPlaylist = typeAttr.equals("playlist", ignoreCase = true) ||
-                            (pendingExtInfLine == null && (cleanUrl.endsWith(".m3u", true) || cleanUrl.endsWith(".m3u8", true)))
+                        val typeAttr = attrs["type"].orEmpty().trim()
+                        val pathWithoutQuery = cleanUrl.substringBefore('?')
+                        val isExplicitPlaylist = typeAttr.equals("playlist", ignoreCase = true)
+                        val isBareM3uRef = pendingExtInfLine == null &&
+                            pathWithoutQuery.endsWith(".m3u", ignoreCase = true)
 
-                        if (isNestedPlaylist && typeAttr.equals("playlist", ignoreCase = true)) {
-                            nestedPlaylists.add(cleanUrl)
+                        if ((isExplicitPlaylist || isBareM3uRef) && cleanUrl.isNotBlank()) {
+                            val ua = pendingUserAgent.ifBlank {
+                                pipeHeaders["User-Agent"] ?: pipeHeaders["user-agent"] ?: ""
+                            }
+                            val ref = pendingReferer.ifBlank {
+                                pipeHeaders["Referer"] ?: pipeHeaders["referer"] ?: ""
+                            }
+                            val nestedGroup = attrs["group-title"].orEmpty()
+                                .ifBlank { pendingGroup.orEmpty() }
+                                .ifBlank { displayName.trim() }
+                            nestedPlaylists.add(
+                                NestedPlaylistRef(
+                                    url = cleanUrl,
+                                    title = displayName.trim(),
+                                    groupTitle = nestedGroup,
+                                    userAgent = ua,
+                                    referer = ref
+                                )
+                            )
                         } else if (cleanUrl.isNotBlank()) {
-                            val chNoRaw = attrs["tvg-chno"].orEmpty().trim()
+                            val chNoRaw = attrs["ch-number"].orEmpty().trim()
                             val parsedChNo = chNoRaw.toIntOrNull() ?: autoNumber
                             if (chNoRaw.isBlank()) autoNumber++ else autoNumber = maxOf(autoNumber + 1, parsedChNo + 1)
 
                             val groupTitle = attrs["group-title"].orEmpty()
                                 .ifBlank { pendingGroup.orEmpty() }
+                                .ifBlank { defaultGroupTitle }
                                 .ifBlank { "Umum" }
 
                             val isRadio = attrs["radio"].equals("true", ignoreCase = true) ||
                                 groupTitle.contains("radio", ignoreCase = true) ||
-                                cleanUrl.endsWith(".aac", ignoreCase = true) ||
-                                cleanUrl.endsWith(".mp3", ignoreCase = true) ||
-                                cleanUrl.endsWith(".ogg", ignoreCase = true) ||
-                                cleanUrl.endsWith(".pls", ignoreCase = true)
+                                pathWithoutQuery.endsWith(".aac", ignoreCase = true) ||
+                                pathWithoutQuery.endsWith(".mp3", ignoreCase = true) ||
+                                pathWithoutQuery.endsWith(".ogg", ignoreCase = true) ||
+                                pathWithoutQuery.endsWith(".pls", ignoreCase = true)
 
                             val logoUrl = attrs["tvg-logo"].orEmpty().trim()
                             val tvgId = attrs["tvg-id"].orEmpty().trim()
-                            val tvgName = attrs["tvg-name"].orEmpty().trim().ifBlank { displayName }
+                            val tvgName = attrs["tvg-name"].orEmpty().trim().ifBlank { displayName.trim() }
 
                             val ua = pendingUserAgent.ifBlank { pipeHeaders["User-Agent"] ?: pipeHeaders["user-agent"] ?: "" }
                             val ref = pendingReferer.ifBlank { pipeHeaders["Referer"] ?: pipeHeaders["referer"] ?: "" }
@@ -171,26 +199,63 @@ object M3uParser {
 
         return M3uParseResult(
             channels = channels,
-            nestedPlaylistUrls = nestedPlaylists,
+            nestedPlaylists = nestedPlaylists,
             epgUrls = epgUrls.toList()
         )
+    }
+
+    private fun collectEpgAttributes(
+        attrs: Map<String, String>,
+        baseUrl: String?,
+        epgUrls: MutableSet<String>
+    ) {
+        val rawTvgUrls = listOfNotNull(
+            attrs["url-tvg"],
+            attrs["x-tvg-url"],
+            attrs["tvg-url"]
+        )
+        rawTvgUrls.forEach { combined ->
+            combined.split(",", ";")
+                .map { it.trim().trim('"', '\'') }
+                .filter { it.isNotBlank() }
+                .map { resolveUrlIfPossible(it, baseUrl) }
+                .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                .forEach { epgUrls.add(it) }
+        }
+    }
+
+    private fun resolveUrlIfPossible(candidate: String, baseUrl: String?): String {
+        val clean = candidate.trim()
+        if (clean.isBlank()) return ""
+        if (clean.contains("://")) return clean
+        if (baseUrl.isNullOrBlank() || (!baseUrl.startsWith("http://", true) && !baseUrl.startsWith("https://", true))) {
+            return clean
+        }
+        return runCatching { URI(baseUrl).resolve(clean).toString() }.getOrDefault(clean)
     }
 
     private fun parseAttributes(line: String): Map<String, String> {
         val map = mutableMapOf<String, String>()
         attrRegex.findAll(line).forEach { match ->
-            map[match.groupValues[1].lowercase()] = match.groupValues[2]
+            val value = match.groupValues[2]
+                .ifEmpty { match.groupValues[3] }
+                .ifEmpty { match.groupValues[4] }
+            map[match.groupValues[1].lowercase()] = value
         }
         return map
     }
 
     private fun extractDisplayName(extInfLine: String): String {
-        var inQuotes = false
+        var inDouble = false
+        var inSingle = false
         var lastComma = -1
         for (i in extInfLine.indices) {
             val c = extInfLine[i]
-            if (c == '"') inQuotes = !inQuotes
-            else if (c == ',' && !inQuotes) lastComma = i
+            when {
+                c == '"' && !inSingle -> inDouble = !inDouble
+                c == '\'' && !inDouble -> inSingle = !inSingle
+                c == ',' && !inDouble && !inSingle -> lastComma = i
+            }
         }
         return if (lastComma >= 0 && lastComma + 1 < extInfLine.length) {
             extInfLine.substring(lastComma + 1).trim()

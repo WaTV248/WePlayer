@@ -19,18 +19,21 @@ import com.example.data.model.EpgProgram
 import com.example.data.model.Provider
 import com.example.data.model.RecordingItem
 import com.example.data.model.RecordingStorageMode
-import com.example.data.model.VisualStylePreset
 import com.example.data.parser.BlindSearchMode
 import com.example.data.repository.IptvRepository
 import com.example.player.ManagedPlayerInstance
 import com.example.player.StreamRecorder
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class AppDestination {
@@ -44,6 +47,7 @@ enum class AppDestination {
 }
 
 enum class MultiScreenLayout(val slotCount: Int, val label: String) {
+    AUTO(0, "Otomatis"),
     SINGLE(1, "1 Layar"),
     DUAL(2, "2 Layar"),
     QUAD(4, "4 Layar"),
@@ -73,17 +77,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsStore = SettingsStore(application)
     val repository = IptvRepository(application, db, settingsStore)
 
-    val mainPlayer = ManagedPlayerInstance(application, repository.okHttpClient, viewModelScope)
+    val mainPlayer = ManagedPlayerInstance(application, repository::getHttpClient, viewModelScope, allowMediaSession = true)
     val multiPlayers = List(9) {
-        ManagedPlayerInstance(application, repository.okHttpClient, viewModelScope)
+        ManagedPlayerInstance(application, repository::getHttpClient, viewModelScope, allowMediaSession = false)
     }
-    val recorder = StreamRecorder(application, repository.okHttpClient, repository, viewModelScope)
+    val recorder = StreamRecorder(application, repository::getHttpClient, repository, viewModelScope)
 
     val settings: StateFlow<AppSettings> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     val providers: StateFlow<List<Provider>> = repository.providersFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val providerNameMap: StateFlow<Map<Long, String>> = providers
+        .map { list -> list.associate { it.id to it.name } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     val recordings: StateFlow<List<RecordingItem>> = repository.recordingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -93,13 +101,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val allChannels: StateFlow<List<Channel>> = combine(
         repository.channelsFlow,
-        settings
-    ) { list, cfg ->
-        when (cfg.channelSortMode) {
-            ChannelSortMode.CHANNEL_NUMBER -> list.sortedWith(compareBy({ it.channelNumber }, { it.name }))
-            ChannelSortMode.NAME_ASC -> list.sortedBy { it.name.lowercase() }
-            ChannelSortMode.GROUP -> list.sortedWith(compareBy({ it.groupTitle }, { it.channelNumber }))
-        }
+        settings,
+        providers
+    ) { list, cfg, providerList ->
+        sortAndNumberChannelsByPlaylist(
+            channels = list,
+            providers = providerList,
+            sortMode = cfg.channelSortMode
+        )
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _currentDestination = MutableStateFlow(AppDestination.HOME)
@@ -109,6 +118,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _selectedChannel = MutableStateFlow<Channel?>(null)
     val selectedChannel: StateFlow<Channel?> = _selectedChannel.asStateFlow()
+
+    private val _epgPreviewChannel = MutableStateFlow<Channel?>(null)
+    val epgPreviewChannel: StateFlow<Channel?> = _epgPreviewChannel.asStateFlow()
+
+    private val _showChannelScheduleOverlay = MutableStateFlow(false)
+    val showChannelScheduleOverlay: StateFlow<Boolean> = _showChannelScheduleOverlay.asStateFlow()
 
     private val _selectedCategory = MutableStateFlow("Semua")
     val selectedCategory: StateFlow<String> = _selectedCategory.asStateFlow()
@@ -128,7 +143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeDecoder = MutableStateFlow(DecoderEngine.EXOPLAYER)
     val activeDecoder: StateFlow<DecoderEngine> = _activeDecoder.asStateFlow()
 
-    private val _multiLayout = MutableStateFlow(MultiScreenLayout.QUAD)
+    private val _multiLayout = MutableStateFlow(MultiScreenLayout.AUTO)
     val multiLayout: StateFlow<MultiScreenLayout> = _multiLayout.asStateFlow()
 
     private val _multiSlots = MutableStateFlow(List(9) { MultiScreenSlotState(slotIndex = it, isMuted = it != 0) })
@@ -150,23 +165,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _playingRecording = MutableStateFlow<RecordingItem?>(null)
     val playingRecording: StateFlow<RecordingItem?> = _playingRecording.asStateFlow()
 
+    private var autoRefreshJob: Job? = null
+
     init {
+        mainPlayer.setMediaSessionNavigationCallbacks(
+            onNext = { chStep(1) },
+            onPrev = { chStep(-1) },
+            onStopSession = { stopAllPlayback() }
+        )
         viewModelScope.launch {
             settings.collect { cfg ->
                 _activeAspectRatio.value = cfg.defaultAspectRatio
                 _activeDecoder.value = cfg.defaultDecoder
                 mainPlayer.setAudioChannelMode(cfg.defaultAudioChannelMode)
+                repository.setAllowInvalidSsl(cfg.allowInvalidSsl)
+                mainPlayer.setMediaSessionEnabled(cfg.mediaSessionEnabled)
             }
+        }
+        viewModelScope.launch {
+            settings
+                .map { it.playlistAutoRefreshMinutes }
+                .distinctUntilChanged()
+                .collect { minutes ->
+                    autoRefreshJob?.cancel()
+                    if (minutes > 0) {
+                        autoRefreshJob = viewModelScope.launch {
+                            while (isActive) {
+                                delay(minutes * 60_000L)
+                                refreshAllProvidersInternal(silent = true)
+                            }
+                        }
+                    }
+                }
         }
     }
 
     fun navigateTo(dest: AppDestination) {
-        if (_currentDestination.value != AppDestination.FULLSCREEN_PLAYER &&
-            dest == AppDestination.FULLSCREEN_PLAYER
-        ) {
-            _previousDestination.value = _currentDestination.value
+        val prev = _currentDestination.value
+        if (prev != AppDestination.FULLSCREEN_PLAYER && dest == AppDestination.FULLSCREEN_PLAYER) {
+            _previousDestination.value = prev
+        }
+        if (dest != AppDestination.FULLSCREEN_PLAYER) {
+            _showChannelScheduleOverlay.value = false
+        }
+        if (dest != AppDestination.EPG) {
+            _epgPreviewChannel.value = null
         }
         _currentDestination.value = dest
+        enforcePlaybackScope(dest)
+        if (dest == AppDestination.MEDIA) {
+            scanRecordingFolders(silent = true)
+        }
+    }
+
+    fun openChannelSchedule(channel: Channel) {
+        if (isChannelLocked(channel)) {
+            _pendingPinChannel.value = channel
+            return
+        }
+        playChannelInternal(channel, goFullscreen = true)
+        _showChannelScheduleOverlay.value = true
+    }
+
+    fun openChannelScheduleFromPlayer() {
+        _showChannelScheduleOverlay.value = true
+    }
+
+    fun closeChannelScheduleFromPlayer() {
+        _showChannelScheduleOverlay.value = false
+    }
+
+    fun stopEpgPreview() {
+        _epgPreviewChannel.value = null
+        mainPlayer.stopAndRelease()
     }
 
     fun navigateBack(): Boolean {
@@ -178,16 +249,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _showSearchDialog.value = false
             return true
         }
+        if (_currentDestination.value == AppDestination.FULLSCREEN_PLAYER && _showChannelScheduleOverlay.value) {
+            _showChannelScheduleOverlay.value = false
+            return true
+        }
         return when (_currentDestination.value) {
             AppDestination.FULLSCREEN_PLAYER -> {
                 _playingRecording.value = null
-                _currentDestination.value = _previousDestination.value
+                _showChannelScheduleOverlay.value = false
+                val target = _previousDestination.value
+                _currentDestination.value = target
+                enforcePlaybackScope(target)
                 true
             }
             AppDestination.HOME -> false
             else -> {
+                _epgPreviewChannel.value = null
                 _currentDestination.value = AppDestination.HOME
+                enforcePlaybackScope(AppDestination.HOME)
                 true
+            }
+        }
+    }
+
+    private fun enforcePlaybackScope(dest: AppDestination) {
+        // Play stream ONLY in FULLSCREEN_PLAYER, MULTI_SCREEN, and when viewing a channel in EPG (Spec #2)
+        when (dest) {
+            AppDestination.FULLSCREEN_PLAYER -> {
+                multiPlayers.forEach { it.stopAndRelease() }
+            }
+            AppDestination.MULTI_SCREEN -> {
+                mainPlayer.stopAndRelease()
+                // Restart active slots if needed
+                _multiSlots.value.forEach { slot ->
+                    val ch = slot.channel
+                    if (ch != null && multiPlayers[slot.slotIndex].exoPlayer.value == null &&
+                        !multiPlayers[slot.slotIndex].usingLegacyMediaPlayer.value
+                    ) {
+                        multiPlayers[slot.slotIndex].playChannel(
+                            channel = ch,
+                            decoder = _activeDecoder.value,
+                            audioMode = slot.audioMode,
+                            preferAudioDescription = settings.value.preferAudioDescription
+                        )
+                        multiPlayers[slot.slotIndex].setMuted(slot.isMuted)
+                    }
+                }
+            }
+            AppDestination.EPG -> {
+                multiPlayers.forEach { it.stopAndRelease() }
+                if (_epgPreviewChannel.value == null) {
+                    mainPlayer.stopAndRelease()
+                }
+            }
+            AppDestination.HOME,
+            AppDestination.LIVE_TV,
+            AppDestination.RADIO,
+            AppDestination.MEDIA -> {
+                mainPlayer.stopAndRelease()
+                multiPlayers.forEach { it.stopAndRelease() }
             }
         }
     }
@@ -208,6 +328,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedCategory.value = cat
     }
 
+    fun chStep(delta: Int) {
+        val list = allChannels.value
+        if (list.isEmpty()) return
+        val curIdx = _selectedChannel.value?.let { cur -> list.indexOfFirst { it.id == cur.id } } ?: -1
+        val nextIdx = if (curIdx < 0) 0 else (curIdx + delta + list.size) % list.size
+        val target = list[nextIdx]
+        val shouldFullscreen = _currentDestination.value == AppDestination.FULLSCREEN_PLAYER
+        requestChannelPlayback(target, goFullscreen = shouldFullscreen)
+    }
+
+    fun cycleAudioChannelMode() {
+        val modes = AudioChannelMode.entries
+        val cur = mainPlayer.techInfo.value.audioChannelMode
+        val next = modes[(modes.indexOf(cur) + 1) % modes.size]
+        setAudioChannelMode(next)
+        postBanner("Audio: ${next.label}")
+    }
+
     fun currentProgramFor(channel: Channel, nowMs: Long = System.currentTimeMillis()): EpgProgram? {
         if (epgPrograms.value.isEmpty()) return null
         return epgPrograms.value.firstOrNull { prog ->
@@ -221,11 +359,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.sortedBy { it.startTimeMs }.take(8)
     }
 
-    private fun matchesEpgChannel(channel: Channel, prog: EpgProgram): Boolean {
+    fun programsForChannel(channel: Channel): List<EpgProgram> {
+        return epgPrograms.value.filter { prog ->
+            matchesEpgChannel(channel, prog)
+        }.sortedBy { it.startTimeMs }
+    }
+
+    fun matchesEpgChannel(channel: Channel, prog: EpgProgram): Boolean {
         if (channel.tvgId.isNotBlank() && prog.channelTvgId.equals(channel.tvgId, ignoreCase = true)) {
             return true
         }
         if (prog.channelNameHint.isNotBlank() && prog.channelNameHint.equals(channel.name, ignoreCase = true)) {
+            return true
+        }
+        if (channel.tvgName.isNotBlank() && prog.channelNameHint.equals(channel.tvgName, ignoreCase = true)) {
             return true
         }
         return prog.channelTvgId.equals(channel.tvgName, ignoreCase = true) ||
@@ -277,16 +424,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: _activeDecoder.value
         _activeDecoder.value = decoderToUse
 
-        if (!sameChannel || mainPlayer.exoPlayer.value == null && !mainPlayer.usingLegacyMediaPlayer.value) {
+        if (goFullscreen) {
+            navigateTo(AppDestination.FULLSCREEN_PLAYER)
+        }
+        if (!sameChannel || (mainPlayer.exoPlayer.value == null && !mainPlayer.usingLegacyMediaPlayer.value)) {
             mainPlayer.playChannel(
                 channel = channel,
                 decoder = decoderToUse,
                 audioMode = settings.value.defaultAudioChannelMode,
                 preferAudioDescription = settings.value.preferAudioDescription
             )
-        }
-        if (goFullscreen) {
-            navigateTo(AppDestination.FULLSCREEN_PLAYER)
         }
     }
 
@@ -340,16 +487,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun scanRecordingFolders(silent: Boolean = false) {
+        viewModelScope.launch {
+            val found = repository.scanStorageRecordings(settings.value)
+            if (!silent) {
+                postBanner(
+                    if (found > 0) "Ditemukan $found berkas rekaman baru di folder penyimpanan"
+                    else "Daftar rekaman sudah terbaru"
+                )
+            }
+        }
+    }
+
     fun playRecording(item: RecordingItem) {
         _playingRecording.value = item
         _selectedChannel.value = null
+        navigateTo(AppDestination.FULLSCREEN_PLAYER)
         mainPlayer.playLocalRecording(
             uriOrPath = item.filePathOrUri,
             title = item.channelName,
             isExternalSaf = item.isExternalSaf,
             decoder = _activeDecoder.value
         )
-        navigateTo(AppDestination.FULLSCREEN_PLAYER)
     }
 
     fun deleteRecording(item: RecordingItem) {
@@ -383,6 +542,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         multiPlayers[slotIndex].setMuted(slot.isMuted)
     }
 
+    fun addChannelToNextEmptyMultiSlot(channel: Channel) {
+        val emptyIdx = _multiSlots.value.indexOfFirst { it.channel == null }
+        val targetIdx = if (emptyIdx >= 0) emptyIdx else 8
+        assignMultiSlotChannel(targetIdx, channel)
+    }
+
     fun toggleMultiSlotMute(slotIndex: Int) {
         val currentList = _multiSlots.value.toMutableList()
         val target = currentList[slotIndex]
@@ -409,7 +574,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Provider & EPG Actions
     fun addM3uUrl(name: String, m3uUrl: String, xmltvUrl: String) {
         if (m3uUrl.isBlank()) {
-            postBanner("Masukkan URL M3U terlebih dahulu")
+            postBanner("Masukkan URL Playlist terlebih dahulu")
             return
         }
         viewModelScope.launch {
@@ -449,6 +614,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     postBanner("Gagal memperbarui: ${it.message}")
                 }
             _isImporting.value = false
+        }
+    }
+
+    fun refreshAllProviders() {
+        viewModelScope.launch {
+            refreshAllProvidersInternal(silent = false)
+        }
+    }
+
+    private suspend fun refreshAllProvidersInternal(silent: Boolean) {
+        val activeProviders = providers.value.filter { it.isEnabled && it.m3uUrl != "manual://blind-search" }
+        if (activeProviders.isEmpty()) return
+        if (!silent) _isImporting.value = true
+        var totalCh = 0
+        var totalEpg = 0
+        activeProviders.forEach { p ->
+            runCatching { repository.refreshProvider(p.id) }
+                .onSuccess { (c, e) ->
+                    totalCh += c
+                    totalEpg += e
+                }
+        }
+        if (!silent) {
+            _isImporting.value = false
+            postBanner("Semua playlist diperbarui: $totalCh saluran, $totalEpg EPG")
         }
     }
 
@@ -563,6 +753,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsStore.update(transform) }
     }
 
+    fun setInternalRecordingFolder(uri: Uri) {
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            getApplication<Application>().contentResolver.takePersistableUriPermission(uri, flags)
+        }
+        updateSettings {
+            it.copy(
+                recordingStorageMode = RecordingStorageMode.INTERNAL,
+                internalSafTreeUri = uri.toString()
+            )
+        }
+        scanRecordingFolders(silent = true)
+        postBanner("Folder penyimpanan internal diatur")
+    }
+
     fun setExternalRecordingFolder(uri: Uri) {
         runCatching {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -574,7 +779,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 externalSafTreeUri = uri.toString()
             )
         }
-        postBanner("Folder penyimpanan eksternal diatur")
+        scanRecordingFolders(silent = true)
+        postBanner("Folder penyimpanan eksternal (SD Card) diatur")
     }
 
     fun queryDeviceCodecs(): List<String> {
@@ -598,10 +804,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = null
     }
 
+    fun stopAllPlayback() {
+        recorder.stopRecording()
+        mainPlayer.stopAndRelease()
+        multiPlayers.forEach { it.stopAndRelease() }
+        _epgPreviewChannel.value = null
+        if (_currentDestination.value == AppDestination.FULLSCREEN_PLAYER ||
+            _currentDestination.value == AppDestination.MULTI_SCREEN
+        ) {
+            _currentDestination.value = AppDestination.HOME
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        autoRefreshJob?.cancel()
         recorder.stopRecording()
         mainPlayer.stopAndRelease()
         multiPlayers.forEach { it.stopAndRelease() }
     }
+}
+
+/**
+ * Keeps channels strictly grouped by playlist order (Playlist 1 first, then Playlist 2, etc.)
+ * without mixing playlists, and assigns continuous non-overlapping channel numbers across playlists
+ * (e.g., Playlist 1: 1..100, Playlist 2: 101.., Playlist 3: ...).
+ */
+fun sortAndNumberChannelsByPlaylist(
+    channels: List<Channel>,
+    providers: List<Provider>,
+    sortMode: ChannelSortMode
+): List<Channel> {
+    if (channels.isEmpty()) return emptyList()
+    val grouped = channels.groupBy { it.providerId }
+    val enabledOrderedIds = providers
+        .filter { it.isEnabled }
+        .sortedBy { it.id }
+        .map { it.id }
+    val remainingIds = grouped.keys.filterNot { it in enabledOrderedIds }.sorted()
+    val playlistOrder = (enabledOrderedIds + remainingIds).filter { grouped.containsKey(it) }
+
+    val result = ArrayList<Channel>(channels.size)
+    var nextStart = 1
+    for (pid in playlistOrder) {
+        val rawList = grouped[pid].orEmpty()
+        val sortedWithinPlaylist = when (sortMode) {
+            ChannelSortMode.CHANNEL_NUMBER -> rawList.sortedWith(
+                compareBy({ it.channelNumber }, { it.name.lowercase() })
+            )
+            ChannelSortMode.NAME_ASC -> rawList.sortedBy { it.name.lowercase() }
+            ChannelSortMode.GROUP -> rawList.sortedWith(
+                compareBy({ it.groupTitle.lowercase() }, { it.channelNumber }, { it.name.lowercase() })
+            )
+        }
+        val minCh = sortedWithinPlaylist.minOfOrNull { it.channelNumber } ?: 1
+        val offset = if (minCh < nextStart) nextStart - minCh else 0
+        var running = nextStart
+        sortedWithinPlaylist.forEachIndexed { idx, ch ->
+            val assigned = if (sortMode == ChannelSortMode.CHANNEL_NUMBER) {
+                val candidate = (ch.channelNumber + offset).coerceAtLeast(nextStart + idx)
+                maxOf(running, candidate)
+            } else {
+                nextStart + idx
+            }
+            running = assigned + 1
+            result.add(
+                if (assigned == ch.channelNumber && ch.channelNumberRaw == assigned.toString()) {
+                    ch
+                } else {
+                    ch.copy(channelNumber = assigned, channelNumberRaw = assigned.toString())
+                }
+            )
+        }
+        nextStart = running
+    }
+    return result
 }

@@ -3,25 +3,34 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -29,13 +38,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.FormatListNumbered
+import androidx.compose.material.icons.filled.Gamepad
 import androidx.compose.material.icons.filled.Input
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowRight
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PermMedia
@@ -43,6 +53,7 @@ import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SlowMotionVideo
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -58,7 +69,9 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,9 +79,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -86,7 +104,11 @@ import com.example.data.model.ChannelSortMode
 import com.example.data.model.DecoderEngine
 import com.example.data.model.Provider
 import com.example.data.model.RecordingStorageMode
+import com.example.data.model.RemoteAction
+import com.example.data.model.RemoteButtonMapping
+import com.example.data.model.RemoteButtonSlot
 import com.example.data.model.VisualStylePreset
+import com.example.data.model.defaultRemoteMappings
 import com.example.data.parser.BlindSearchMode
 import com.example.ui.BlindSearchUiState
 import com.example.ui.theme.AmberBright
@@ -109,6 +131,7 @@ enum class SettingsSection(val title: String) {
     PEMAIN("Pemain"),
     PERPUSTAKAAN_MEDIA("Perpustakaan media"),
     TELEGUIDE_EPG("Teleguide EPG"),
+    PEMETAAN_TOMBOL("Pemetaan tombol remote"),
     PENGATURAN_LANJUTAN("Pengaturan lanjutan")
 }
 
@@ -129,6 +152,7 @@ fun SettingsDrawerOverlay(
     onAddM3uUrl: (String, String, String) -> Unit,
     onImportLocalM3u: (String, Uri) -> Unit,
     onRefreshProvider: (Provider) -> Unit,
+    onRefreshAllProviders: () -> Unit,
     onToggleProvider: (Provider) -> Unit,
     onDeleteProvider: (Provider) -> Unit,
     onRunBlindSearch: (BlindSearchMode, String, String, Boolean, String, Int, Int, String, Int) -> Unit,
@@ -136,7 +160,9 @@ fun SettingsDrawerOverlay(
     onImportXmltvUrl: (String) -> Unit,
     onImportXmltvUri: (Uri) -> Unit,
     onClearEpg: () -> Unit,
-    onPickExternalRecordingTree: (Uri) -> Unit
+    onPickInternalRecordingTree: (Uri) -> Unit,
+    onPickExternalRecordingTree: (Uri) -> Unit,
+    onScanRecordingFolders: () -> Unit
 ) {
     var activeSection by remember(initialSection) { mutableStateOf(initialSection) }
     var searchExpanded by remember { mutableStateOf(false) }
@@ -156,7 +182,13 @@ fun SettingsDrawerOverlay(
         if (uri != null) onImportXmltvUri(uri)
     }
 
-    val safFolderPicker = rememberLauncherForActivityResult(
+    val internalFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) onPickInternalRecordingTree(uri)
+    }
+
+    val externalFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) onPickExternalRecordingTree(uri)
@@ -172,7 +204,7 @@ fun SettingsDrawerOverlay(
             color = SlateDrawerOverlay,
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .widthIn(min = 310.dp, max = 430.dp)
+                .widthIn(min = 310.dp, max = 440.dp)
                 .fillMaxHeight()
                 .clickable(enabled = false) {}
                 .testTag("settings_drawer_surface")
@@ -180,7 +212,7 @@ fun SettingsDrawerOverlay(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
+                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End))
                     .navigationBarsPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
@@ -236,13 +268,14 @@ fun SettingsDrawerOverlay(
                 when (activeSection) {
                     SettingsSection.ROOT -> {
                         val rootItems = listOf(
-                            Triple(SettingsSection.PEMBERI, Icons.Default.Input, "Input M3U, XMLTV, Blind Search"),
+                            Triple(SettingsSection.PEMBERI, Icons.Default.Input, "Input Playlist, Refresh Otomatis, Blind Search"),
                             Triple(SettingsSection.GAYA_VISUAL, Icons.Default.Palette, "${settings.visualStyle.label} • ${settings.orientationMode.label}"),
                             Triple(SettingsSection.DAFTAR_PENGATURAN, Icons.Default.FormatListNumbered, settings.channelSortMode.label),
                             Triple(SettingsSection.ANTARMUKA_PEMAIN, Icons.Default.PlayCircleOutline, "OSD ${settings.osdTimeoutSeconds}s • ${settings.defaultAspectRatio.label}"),
                             Triple(SettingsSection.PEMAIN, Icons.Default.SlowMotionVideo, "${settings.defaultDecoder.displayName} • ${settings.defaultAudioChannelMode.shortLabel}"),
                             Triple(SettingsSection.PERPUSTAKAAN_MEDIA, Icons.Default.PermMedia, settings.recordingStorageMode.label),
                             Triple(SettingsSection.TELEGUIDE_EPG, Icons.Default.CalendarMonth, "$epgCount jadwal tersimpan"),
+                            Triple(SettingsSection.PEMETAAN_TOMBOL, Icons.Default.Gamepad, "Atur ulang tombol remote TV & D-pad"),
                             Triple(SettingsSection.PENGATURAN_LANJUTAN, Icons.Default.Build, "Parental Lock (${settings.parentalMinAgeRating}+), Status Aplikasi")
                         ).filter {
                             searchText.isBlank() ||
@@ -251,6 +284,34 @@ fun SettingsDrawerOverlay(
                         }
 
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            item {
+                                Text(
+                                    text = "Orientasi Layar",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = accent,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 6.dp)
+                                ) {
+                                    items(AppOrientationMode.entries) { mode ->
+                                        val label = when (mode) {
+                                            AppOrientationMode.AUTO -> "Otomatis"
+                                            AppOrientationMode.LANDSCAPE -> "Landscape"
+                                            AppOrientationMode.PORTRAIT -> "Potret"
+                                        }
+                                        FilterChip(
+                                            selected = settings.orientationMode == mode,
+                                            onClick = { onUpdateSettings { it.copy(orientationMode = mode) } },
+                                            label = { Text(label, maxLines = 1) },
+                                            modifier = Modifier.testTag("settings_orientation_${mode.name.lowercase()}")
+                                        )
+                                    }
+                                }
+                            }
                             items(rootItems) { (section, icon, desc) ->
                                 SettingsRootRow(
                                     icon = icon,
@@ -268,10 +329,15 @@ fun SettingsDrawerOverlay(
                         PemberiSectionContent(
                             providers = providers,
                             accent = accent,
+                            refreshIntervalMinutes = settings.playlistAutoRefreshMinutes,
                             blindSearchState = blindSearchState,
                             onAddM3uUrl = onAddM3uUrl,
                             onPickLocalM3u = { m3uFilePicker.launch(arrayOf("*/*")) },
                             onRefreshProvider = onRefreshProvider,
+                            onRefreshAllProviders = onRefreshAllProviders,
+                            onChangeRefreshInterval = { mins ->
+                                onUpdateSettings { it.copy(playlistAutoRefreshMinutes = mins) }
+                            },
                             onToggleProvider = onToggleProvider,
                             onDeleteProvider = onDeleteProvider,
                             onRunBlindSearch = onRunBlindSearch,
@@ -313,8 +379,8 @@ fun SettingsDrawerOverlay(
                             }
                             item {
                                 SettingsSwitchRow(
-                                    title = "Tampilkan Nomor Saluran (tvg-chno)",
-                                    subtitle = "Sertakan nomor CH pada daftar dan OSD",
+                                    title = "Tampilkan Nomor Saluran (ch-number)",
+                                    subtitle = "Sertakan nomor CH dari tag ch-number pada daftar dan OSD",
                                     checked = settings.showChannelNumbers,
                                     onCheckedChange = { v -> onUpdateSettings { it.copy(showChannelNumbers = v) } }
                                 )
@@ -409,6 +475,11 @@ fun SettingsDrawerOverlay(
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             item {
                                 Text("Penyimpanan Rekaman Siaran", style = MaterialTheme.typography.titleMedium, color = accent)
+                                Text(
+                                    text = "Pilih folder penyimpanan internal atau eksternal (SD Card) yang dapat diakses langsung di Menu Media.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextSecondary
+                                )
                             }
                             item {
                                 SettingsRadioRow(
@@ -418,38 +489,72 @@ fun SettingsDrawerOverlay(
                                         onUpdateSettings { it.copy(recordingStorageMode = RecordingStorageMode.INTERNAL) }
                                     }
                                 )
+                                OutlinedButton(
+                                    onClick = { internalFolderPicker.launch(null) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("pick_internal_folder_btn")
+                                ) {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Pilih Folder Penyimpanan Internal")
+                                }
+                                Text(
+                                    text = if (settings.internalSafTreeUri.isNotBlank()) "Folder Internal: ${settings.internalSafTreeUri}"
+                                    else "Folder Internal Bawaan: /files/recordings",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
                             }
                             item {
+                                HorizontalDivider(color = DividerSubtle)
                                 SettingsRadioRow(
                                     label = RecordingStorageMode.EXTERNAL_SAF.label,
                                     selected = settings.recordingStorageMode == RecordingStorageMode.EXTERNAL_SAF,
                                     onClick = {
                                         if (settings.externalSafTreeUri.isBlank()) {
-                                            safFolderPicker.launch(null)
+                                            externalFolderPicker.launch(null)
                                         } else {
                                             onUpdateSettings { it.copy(recordingStorageMode = RecordingStorageMode.EXTERNAL_SAF) }
                                         }
                                     }
                                 )
-                            }
-                            item {
                                 OutlinedButton(
-                                    onClick = { safFolderPicker.launch(null) },
-                                    modifier = Modifier.fillMaxWidth()
+                                    onClick = { externalFolderPicker.launch(null) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("pick_external_folder_btn")
                                 ) {
                                     Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Pilih Folder Penyimpanan Eksternal")
+                                    Text("Pilih Folder Penyimpanan Eksternal (SD Card)")
                                 }
                                 if (settings.externalSafTreeUri.isNotBlank()) {
-                                    Spacer(Modifier.height(6.dp))
                                     Text(
-                                        text = "Folder aktif: ${settings.externalSafTreeUri}",
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        text = "Folder Eksternal: ${settings.externalSafTreeUri}",
+                                        style = MaterialTheme.typography.bodySmall,
                                         color = TextSecondary,
                                         maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 4.dp)
                                     )
+                                }
+                            }
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
+                                Button(
+                                    onClick = onScanRecordingFolders,
+                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_scan_recordings_btn")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = Color(0xFF0E141B), modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Pindai Folder Rekaman ke Menu Media", color = Color(0xFF0E141B), fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -517,6 +622,14 @@ fun SettingsDrawerOverlay(
                         }
                     }
 
+                    SettingsSection.PEMETAAN_TOMBOL -> {
+                        RemoteButtonMapperSection(
+                            settings = settings,
+                            accent = accent,
+                            onUpdateSettings = onUpdateSettings
+                        )
+                    }
+
                     SettingsSection.PENGATURAN_LANJUTAN -> {
                         var pinInput by remember(settings.parentalPin) { mutableStateOf(settings.parentalPin) }
                         var ageInput by remember(settings.parentalMinAgeRating) {
@@ -574,6 +687,27 @@ fun SettingsDrawerOverlay(
 
                             item {
                                 HorizontalDivider(color = DividerSubtle)
+                                Text("Jaringan & Sesi Media", style = MaterialTheme.typography.titleMedium, color = accent)
+                                Spacer(Modifier.height(4.dp))
+                                SettingsSwitchRow(
+                                    title = "Izinkan sertifikat SSL Tidak Valid",
+                                    subtitle = "Izinkan HTTPS dengan sertifikat self-signed/kedaluwarsa pada server IPTV & playlist",
+                                    checked = settings.allowInvalidSsl,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(allowInvalidSsl = v) } },
+                                    modifier = Modifier.testTag("allow_invalid_ssl_switch")
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                SettingsSwitchRow(
+                                    title = "MediaSession",
+                                    subtitle = "Aktifkan kontrol pemutaran sistem Android, tombol media remote, dan metadata siaran",
+                                    checked = settings.mediaSessionEnabled,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(mediaSessionEnabled = v) } },
+                                    modifier = Modifier.testTag("media_session_switch")
+                                )
+                            }
+
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
                                 Text("Status Aplikasi & Dekoder Perangkat", style = MaterialTheme.typography.titleMedium, color = accent)
                                 Spacer(Modifier.height(6.dp))
                                 Surface(
@@ -592,7 +726,7 @@ fun SettingsDrawerOverlay(
                                                     .clip(RoundedCornerShape(8.dp))
                                             )
                                             Spacer(Modifier.width(10.dp))
-                                            Text("WePlayer IPTV • Versi 1.0", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                            Text("WePlayer IPTV • Versi 1.1", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                                         }
                                         Text("Penyedia: ${providers.size} • TV: $tvCount • Radio: $radioCount", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                                         Text("Program EPG: $epgCount • Rekaman Media: $recordingCount", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
@@ -613,14 +747,18 @@ fun SettingsDrawerOverlay(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PemberiSectionContent(
     providers: List<Provider>,
     accent: Color,
+    refreshIntervalMinutes: Int,
     blindSearchState: BlindSearchUiState,
     onAddM3uUrl: (String, String, String) -> Unit,
     onPickLocalM3u: () -> Unit,
     onRefreshProvider: (Provider) -> Unit,
+    onRefreshAllProviders: () -> Unit,
+    onChangeRefreshInterval: (Int) -> Unit,
     onToggleProvider: (Provider) -> Unit,
     onDeleteProvider: (Provider) -> Unit,
     onRunBlindSearch: (BlindSearchMode, String, String, Boolean, String, Int, Int, String, Int) -> Unit,
@@ -913,6 +1051,54 @@ private fun PemberiSectionContent(
 
         item {
             HorizontalDivider(color = DividerSubtle)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Refresh Playlist Otomatis", style = MaterialTheme.typography.titleMedium, color = accent)
+                OutlinedButton(
+                    onClick = onRefreshAllProviders,
+                    modifier = Modifier.testTag("refresh_all_providers_btn")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Refresh Semua")
+                }
+            }
+            Text(
+                text = "Perbarui daftar saluran secara berkala sesuai interval waktu pilihan Anda.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(6.dp))
+            val intervals = listOf(
+                0 to "Manual",
+                15 to "15 Menit",
+                30 to "30 Menit",
+                60 to "1 Jam",
+                180 to "3 Jam",
+                360 to "6 Jam",
+                720 to "12 Jam",
+                1440 to "24 Jam"
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                intervals.forEach { (mins, label) ->
+                    FilterChip(
+                        selected = refreshIntervalMinutes == mins,
+                        onClick = { onChangeRefreshInterval(mins) },
+                        label = { Text(label, maxLines = 1) },
+                        modifier = Modifier.testTag("refresh_interval_$mins")
+                    )
+                }
+            }
+        }
+
+        item {
+            HorizontalDivider(color = DividerSubtle)
             Text("Kelola Penyedia (${providers.size})", style = MaterialTheme.typography.titleMedium, color = accent)
         }
 
@@ -961,6 +1147,184 @@ private fun PemberiSectionContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RemoteButtonMapperSection(
+    settings: AppSettings,
+    accent: Color,
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit
+) {
+    var capturingSlot by remember { mutableStateOf<RemoteButtonSlot?>(null) }
+    var editingActionSlot by remember { mutableStateOf<RemoteButtonSlot?>(null) }
+
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Pemetaan Tombol Remote (Button Mapper)", style = MaterialTheme.typography.titleMedium, color = accent)
+                    Text(
+                        text = "Sesuaikan fungsi tombol remote Android TV atau tangkap tombol baru secara langsung.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        onUpdateSettings { it.copy(remoteMappings = defaultRemoteMappings()) }
+                    },
+                    modifier = Modifier.testTag("reset_remote_mapping_btn")
+                ) {
+                    Text("Reset")
+                }
+            }
+        }
+
+        items(RemoteButtonSlot.entries, key = { it.id }) { slot ->
+            val currentMap = settings.remoteMappings[slot.id] ?: RemoteButtonMapping(
+                keyCode = slot.defaultKeyCode,
+                keyLabel = android.view.KeyEvent.keyCodeToString(slot.defaultKeyCode).removePrefix("KEYCODE_"),
+                action = slot.defaultAction
+            )
+            Surface(
+                color = SlateSurface.copy(alpha = 0.85f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(slot.label, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Text(
+                                text = "Tombol: ${currentMap.keyLabel} -> ${currentMap.action.label}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = accent
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { capturingSlot = slot },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("capture_key_${slot.id}")
+                        ) {
+                            Text("Tangkap Tombol", maxLines = 1)
+                        }
+                        Button(
+                            onClick = { editingActionSlot = slot },
+                            colors = ButtonDefaults.buttonColors(containerColor = accent),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("map_action_${slot.id}")
+                        ) {
+                            Text("Ubah Aksi", color = Color(0xFF0E141B), fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    capturingSlot?.let { slot ->
+        val focusRequester = remember { FocusRequester() }
+        LaunchedEffect(slot) { focusRequester.requestFocus() }
+
+        AlertDialog(
+            onDismissRequest = { capturingSlot = null },
+            title = { Text("Tekan Tombol Remote") },
+            text = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(SlateSurfaceElevated, RoundedCornerShape(8.dp))
+                        .border(2.dp, accent, RoundedCornerShape(8.dp))
+                        .focusRequester(focusRequester)
+                        .focusable()
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown) {
+                                val code = ev.nativeKeyEvent.keyCode
+                                // Ignore D-pad navigation & Back inside dialog so user can cancel if needed
+                                if (code != android.view.KeyEvent.KEYCODE_BACK &&
+                                    code != android.view.KeyEvent.KEYCODE_DPAD_CENTER &&
+                                    code != android.view.KeyEvent.KEYCODE_ENTER
+                                ) {
+                                    val label = android.view.KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
+                                    onUpdateSettings { cfg ->
+                                        val prev = cfg.remoteMappings[slot.id] ?: RemoteButtonMapping(
+                                            slot.defaultKeyCode, label, slot.defaultAction
+                                        )
+                                        val nextMap = cfg.remoteMappings.toMutableMap()
+                                        nextMap[slot.id] = prev.copy(keyCode = code, keyLabel = label)
+                                        cfg.copy(remoteMappings = nextMap)
+                                    }
+                                    capturingSlot = null
+                                    return@onPreviewKeyEvent true
+                                }
+                            }
+                            false
+                        }
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Tekan tombol fisik pada remote Anda untuk dipetakan ke \"${slot.label}\"...",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { capturingSlot = null }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    editingActionSlot?.let { slot ->
+        val currentMap = settings.remoteMappings[slot.id] ?: RemoteButtonMapping(
+            slot.defaultKeyCode,
+            android.view.KeyEvent.keyCodeToString(slot.defaultKeyCode).removePrefix("KEYCODE_"),
+            slot.defaultAction
+        )
+        AlertDialog(
+            onDismissRequest = { editingActionSlot = null },
+            title = { Text("Pilih Aksi — ${slot.label}") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(min = 120.dp, max = 210.dp)) {
+                    items(RemoteAction.entries) { act ->
+                        SettingsRadioRow(
+                            label = act.label,
+                            selected = currentMap.action == act,
+                            onClick = {
+                                onUpdateSettings { cfg ->
+                                    val nextMap = cfg.remoteMappings.toMutableMap()
+                                    nextMap[slot.id] = currentMap.copy(action = act)
+                                    cfg.copy(remoteMappings = nextMap)
+                                }
+                                editingActionSlot = null
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { editingActionSlot = null }) {
+                    Text("Tutup")
+                }
+            }
+        )
+    }
+}
+
 @Composable
 private fun SettingsRootRow(
     icon: ImageVector,
@@ -977,6 +1341,7 @@ private fun SettingsRootRow(
     }
     Surface(
         color = bg,
+        border = if (focused) BorderStroke(2.dp, AmberBright) else null,
         shape = RoundedCornerShape(6.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -1013,11 +1378,21 @@ private fun SettingsRadioRow(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    var focused by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (focused) AmberFocus.copy(alpha = 0.45f) else Color.Transparent)
+            .border(
+                width = if (focused) 1.5.dp else 0.dp,
+                color = if (focused) AmberBright else Color.Transparent,
+                shape = RoundedCornerShape(6.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
             .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
+            .padding(vertical = 4.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         RadioButton(selected = selected, onClick = onClick)
@@ -1031,13 +1406,24 @@ private fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
 ) {
+    var focused by remember { mutableStateOf(false) }
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (focused) AmberFocus.copy(alpha = 0.45f) else Color.Transparent)
+            .border(
+                width = if (focused) 1.5.dp else 0.dp,
+                color = if (focused) AmberBright else Color.Transparent,
+                shape = RoundedCornerShape(6.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
             .clickable { onCheckedChange(!checked) }
-            .padding(vertical = 6.dp),
+            .padding(vertical = 6.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {

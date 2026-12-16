@@ -1,8 +1,10 @@
 package com.example.ui.components
 
 import android.graphics.Color as AndroidColor
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.graphics.SurfaceTexture
+import android.view.LayoutInflater
+import android.view.Surface
+import android.view.TextureView
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
@@ -108,16 +110,22 @@ fun UnifiedPlayerSurface(
                         )
                     )
             )
-            // Keep hidden/minimal PlayerView attached if ExoPlayer is running audio + subtitles
+            // Keep hidden/minimal TextureView-backed PlayerView attached if ExoPlayer is running audio + subtitles
             if (!usingLegacy && exoPlayer != null) {
                 AndroidView(
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
+                        (LayoutInflater.from(ctx).inflate(R.layout.view_player_texture, null, false) as PlayerView).apply {
                             useController = false
                             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         }
                     },
-                    update = { view -> view.player = exoPlayer },
+                    update = { view ->
+                        if (view.player !== exoPlayer) {
+                            view.player = exoPlayer
+                        }
+                    },
+                    onReset = { view -> view.player = null },
+                    onRelease = { view -> view.player = null },
                     modifier = Modifier.size(1.dp)
                 )
             }
@@ -161,35 +169,51 @@ fun UnifiedPlayerSurface(
                 if (usingLegacy) {
                     AndroidView(
                         factory = { ctx ->
-                            SurfaceView(ctx).apply {
+                            TextureView(ctx).apply {
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
                                 )
-                                holder.addCallback(object : SurfaceHolder.Callback {
-                                    override fun surfaceCreated(holder: SurfaceHolder) {
-                                        playerInstance.attachLegacySurface(holder)
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    private var surface: Surface? = null
+
+                                    override fun onSurfaceTextureAvailable(
+                                        st: SurfaceTexture,
+                                        width: Int,
+                                        height: Int
+                                    ) {
+                                        surface?.release()
+                                        val s = Surface(st)
+                                        surface = s
+                                        playerInstance.attachLegacySurface(s)
                                     }
 
-                                    override fun surfaceChanged(
-                                        holder: SurfaceHolder,
-                                        format: Int,
+                                    override fun onSurfaceTextureSizeChanged(
+                                        st: SurfaceTexture,
                                         width: Int,
                                         height: Int
                                     ) {}
 
-                                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                         playerInstance.attachLegacySurface(null)
+                                        surface?.release()
+                                        surface = null
+                                        return true
                                     }
-                                })
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                }
                             }
+                        },
+                        onRelease = {
+                            playerInstance.attachLegacySurface(null)
                         },
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
                     AndroidView(
                         factory = { ctx ->
-                            PlayerView(ctx).apply {
+                            (LayoutInflater.from(ctx).inflate(R.layout.view_player_texture, null, false) as PlayerView).apply {
                                 layoutParams = ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -214,9 +238,15 @@ fun UnifiedPlayerSurface(
                             }
                         },
                         update = { view ->
-                            view.player = exoPlayer
-                            view.resizeMode = resizeMode
+                            if (view.player !== exoPlayer) {
+                                view.player = exoPlayer
+                            }
+                            if (view.resizeMode != resizeMode) {
+                                view.resizeMode = resizeMode
+                            }
                         },
+                        onReset = { view -> view.player = null },
+                        onRelease = { view -> view.player = null },
                         modifier = Modifier.fillMaxSize()
                     )
                 }

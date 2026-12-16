@@ -16,7 +16,7 @@ object XmltvParser {
         val programs = mutableListOf<EpgProgram>()
         val channelNames = mutableMapOf<String, String>()
         val buffered = BufferedInputStream(inputStream)
-        val actualStream = if (isGzipStream(buffered)) GZIPInputStream(buffered) else buffered
+        val actualStream = unwrapCompressedStream(buffered)
 
         val factory = XmlPullParserFactory.newInstance()
         val parser = factory.newPullParser()
@@ -32,6 +32,9 @@ object XmltvParser {
         var progStart = 0L
         var progStop = 0L
         var progTitle = ""
+        var progSubTitle = ""
+        var progEpisodeNum = ""
+        var progIconUrl = ""
         var progDesc = ""
         var progCategory = ""
         var progRatingLabel = ""
@@ -60,12 +63,26 @@ object XmltvParser {
                             progStart = parseXmltvDate(parser.getAttributeValue(null, "start")) + offsetMs
                             progStop = parseXmltvDate(parser.getAttributeValue(null, "stop")) + offsetMs
                             progTitle = ""
+                            progSubTitle = ""
+                            progEpisodeNum = ""
+                            progIconUrl = ""
                             progDesc = ""
                             progCategory = ""
                             progRatingLabel = ""
                         }
-                        "title" -> if (inProgramme) progTitle = safeNextText(parser)
-                        "desc" -> if (inProgramme) progDesc = safeNextText(parser)
+                        "title" -> if (inProgramme && progTitle.isBlank()) progTitle = safeNextText(parser)
+                        "sub-title" -> if (inProgramme && progSubTitle.isBlank()) progSubTitle = safeNextText(parser)
+                        "episode-num" -> if (inProgramme) {
+                            val sys = parser.getAttributeValue(null, "system").orEmpty().lowercase()
+                            val valText = safeNextText(parser)
+                            if (valText.isNotBlank() && (progEpisodeNum.isBlank() || sys == "xmltv_ns")) {
+                                progEpisodeNum = valText
+                            }
+                        }
+                        "icon" -> if (inProgramme && progIconUrl.isBlank()) {
+                            progIconUrl = parser.getAttributeValue(null, "src").orEmpty().trim()
+                        }
+                        "desc" -> if (inProgramme && progDesc.isBlank()) progDesc = safeNextText(parser)
                         "category" -> if (inProgramme && progCategory.isBlank()) progCategory = safeNextText(parser)
                         "rating" -> if (inProgramme) inRating = true
                         "value" -> if (inProgramme && inRating) progRatingLabel = safeNextText(parser)
@@ -83,6 +100,9 @@ object XmltvParser {
                                         channelTvgId = progChannel,
                                         channelNameHint = channelNames[progChannel].orEmpty(),
                                         title = progTitle.ifBlank { "Program Siaran" },
+                                        subTitle = progSubTitle,
+                                        episodeNum = progEpisodeNum,
+                                        iconUrl = progIconUrl,
                                         description = progDesc,
                                         category = progCategory.ifBlank { "Umum" },
                                         startTimeMs = progStart,
@@ -110,12 +130,28 @@ object XmltvParser {
         }
     }
 
-    private fun isGzipStream(bis: BufferedInputStream): Boolean {
-        bis.mark(2)
+    private fun unwrapCompressedStream(bis: BufferedInputStream): InputStream {
+        bis.mark(4)
         val b0 = bis.read()
         val b1 = bis.read()
+        val b2 = bis.read()
+        val b3 = bis.read()
         bis.reset()
-        return b0 == 0x1F && b1 == 0x8B
+        return when {
+            b0 == 0x1F && b1 == 0x8B -> GZIPInputStream(bis)
+            b0 == 0x50 && b1 == 0x4B && b2 == 0x03 && b3 == 0x04 -> {
+                val zis = java.util.zip.ZipInputStream(bis)
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name.lowercase().endsWith(".xml")) {
+                        return zis
+                    }
+                    entry = zis.nextEntry
+                }
+                bis
+            }
+            else -> bis
+        }
     }
 
     private fun parseXmltvDate(raw: String?): Long {
@@ -123,14 +159,18 @@ object XmltvParser {
         val cleaned = raw.trim()
         val formats = listOf(
             "yyyyMMddHHmmss Z",
+            "yyyyMMddHHmmssZ",
             "yyyyMMddHHmmss",
             "yyyyMMddHHmm Z",
-            "yyyyMMddHHmm"
+            "yyyyMMddHHmmZ",
+            "yyyyMMddHHmm",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssZ"
         )
         for (pattern in formats) {
             try {
                 val sdf = SimpleDateFormat(pattern, Locale.US)
-                if (!pattern.contains("Z")) {
+                if (!pattern.contains("Z") || pattern.endsWith("'Z'")) {
                     sdf.timeZone = TimeZone.getTimeZone("UTC")
                 }
                 val date = sdf.parse(cleaned)

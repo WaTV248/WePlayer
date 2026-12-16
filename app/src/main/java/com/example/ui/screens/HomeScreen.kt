@@ -142,7 +142,7 @@ fun HomeScreen(
             .navigationBarsPadding(),
         contentAlignment = Alignment.Center
     ) {
-        val isWide = maxWidth >= 600.dp
+        val isWide = maxWidth >= 520.dp || maxWidth > maxHeight
         val isShortLandscape = maxHeight < 460.dp
         val columns = if (isWide) 4 else 2
 
@@ -151,7 +151,7 @@ fun HomeScreen(
                 .widthIn(max = 880.dp)
                 .fillMaxWidth()
                 .padding(
-                    horizontal = if (isWide) 24.dp else 16.dp,
+                    horizontal = if (isWide) 20.dp else 16.dp,
                     vertical = if (isShortLandscape) 4.dp else 12.dp
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -160,8 +160,8 @@ fun HomeScreen(
             LazyVerticalGrid(
                 columns = GridCells.Fixed(columns),
                 contentPadding = PaddingValues(if (isShortLandscape) 4.dp else 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(if (isWide) 18.dp else 12.dp),
-                verticalArrangement = Arrangement.spacedBy(if (isShortLandscape) 10.dp else if (isWide) 20.dp else 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (isWide) 14.dp else 12.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isShortLandscape) 8.dp else if (isWide) 18.dp else 12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 items(tiles, key = { it.testTag }) { tile ->

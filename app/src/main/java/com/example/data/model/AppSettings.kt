@@ -1,5 +1,23 @@
 package com.example.data.model
 
+data class RemoteButtonMapping(
+    val keyCode: Int,
+    val keyLabel: String,
+    val action: RemoteAction
+)
+
+fun defaultRemoteMappings(): Map<String, RemoteButtonMapping> =
+    RemoteButtonSlot.entries.associate { slot ->
+        val rawLabel = runCatching {
+            android.view.KeyEvent.keyCodeToString(slot.defaultKeyCode)
+        }.getOrNull().orEmpty().ifBlank { "KEYCODE_${slot.defaultKeyCode}" }
+        slot.id to RemoteButtonMapping(
+            keyCode = slot.defaultKeyCode,
+            keyLabel = rawLabel.removePrefix("KEYCODE_"),
+            action = slot.defaultAction
+        )
+    }
+
 data class AppSettings(
     val visualStyle: VisualStylePreset = VisualStylePreset.MARBLE_GOLD,
     val orientationMode: AppOrientationMode = AppOrientationMode.AUTO,
@@ -14,10 +32,15 @@ data class AppSettings(
     val showTechBadgesInOsd: Boolean = true,
     val osdTimeoutSeconds: Int = 6,
     val recordingStorageMode: RecordingStorageMode = RecordingStorageMode.INTERNAL,
+    val internalSafTreeUri: String = "",
     val externalSafTreeUri: String = "",
+    val playlistAutoRefreshMinutes: Int = 0,
     val epgTimeOffsetHours: Int = 0,
     val epgAutoRefreshHours: Int = 12,
     val parentalLockEnabled: Boolean = false,
     val parentalPin: String = "0000",
-    val parentalMinAgeRating: Int = 17
+    val parentalMinAgeRating: Int = 17,
+    val allowInvalidSsl: Boolean = false,
+    val mediaSessionEnabled: Boolean = true,
+    val remoteMappings: Map<String, RemoteButtonMapping> = defaultRemoteMappings()
 )

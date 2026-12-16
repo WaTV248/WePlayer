@@ -50,8 +50,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
-import com.example.data.model.EpgProgram
-import com.example.data.model.StreamTechInfo
 import com.example.player.TeletextColor
 import com.example.player.TeletextMagazineRenderer
 import com.example.player.TeletextRow
@@ -69,9 +67,6 @@ private fun TeletextColor.toComposeColor(): Color = Color(this.argb)
 fun TeletextTvOverlay(
     state: TeletextSessionState,
     channelName: String,
-    techInfo: StreamTechInfo,
-    currentProgram: EpgProgram?,
-    upcomingPrograms: List<EpgProgram>,
     onPressDigit: (Int) -> Unit,
     onSelectPage: (Int) -> Unit,
     onStepPage: (Int) -> Unit,
@@ -98,18 +93,12 @@ fun TeletextTvOverlay(
         state.hasLiveEbuSignal,
         state.hasLiveCuesSignal,
         state.signalStatusText,
-        channelName,
-        techInfo,
-        currentProgram,
-        upcomingPrograms
+        channelName
     ) {
         TeletextMagazineRenderer.buildPageForDisplay(
             pageNumber = state.currentPage,
             state = state,
-            channelName = channelName,
-            techInfo = techInfo,
-            currentProgram = currentProgram,
-            upcomingPrograms = upcomingPrograms
+            channelName = channelName
         )
     }
 
@@ -164,7 +153,7 @@ fun TeletextTvOverlay(
             .testTag("teletext_tv_overlay")
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isWide = maxWidth >= 600.dp
+            val isWide = maxWidth >= 520.dp || maxWidth > maxHeight
 
             if (isWide) {
                 Row(
@@ -330,40 +319,52 @@ private fun TeletextCrtDisplay(
                     )
                 }
 
-                // Row 23: FastText Colored Links (Red / Green / Yellow / Blue)
+                // Row 23: FastText Colored Links (only from live stream Teletext pages)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height((rowHeight * 1.2f).coerceAtLeast(22.dp))
                         .padding(top = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    page.fastTextLinks.take(4).forEachIndexed { idx, link ->
-                        val bg = link.color.toComposeColor()
-                        val fg = if (link.color == TeletextColor.YELLOW || link.color == TeletextColor.GREEN) {
-                            Color.Black
-                        } else {
-                            Color.White
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(3.dp))
-                                .background(bg)
-                                .clickable { onSelectPage(link.pageNumber) }
-                                .testTag("teletext_fasttext_$idx"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "${link.label} ${link.pageNumber}",
-                                fontFamily = TeletextMonoFont,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = (cellFontSp.value * 0.92f).coerceAtLeast(9f).sp,
-                                color = fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Clip
-                            )
+                    if (page.fastTextLinks.isEmpty()) {
+                        Text(
+                            text = "Teletext Bawaan Streaming • Ketik P100-P899",
+                            fontFamily = TeletextMonoFont,
+                            fontSize = (cellFontSp.value * 0.86f).coerceAtLeast(9f).sp,
+                            color = TeletextColor.CYAN.toComposeColor(),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        page.fastTextLinks.take(4).forEachIndexed { idx, link ->
+                            val bg = link.color.toComposeColor()
+                            val fg = if (link.color == TeletextColor.YELLOW || link.color == TeletextColor.GREEN) {
+                                Color.Black
+                            } else {
+                                Color.White
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(bg)
+                                    .clickable { onSelectPage(link.pageNumber) }
+                                    .testTag("teletext_fasttext_$idx"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${link.label} ${link.pageNumber}",
+                                    fontFamily = TeletextMonoFont,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = (cellFontSp.value * 0.92f).coerceAtLeast(9f).sp,
+                                    color = fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Clip
+                                )
+                            }
                         }
                     }
                 }
@@ -475,7 +476,6 @@ private fun TeletextRemoteKeypad(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     RemoteKeyButton("P100", Modifier.weight(1f)) { onSelectPage(100) }
-                    RemoteKeyButton("P200", Modifier.weight(1f)) { onSelectPage(200) }
                     RemoteKeyButton("P888", Modifier.weight(1f)) { onSelectPage(888) }
                     RemoteKeyButton("REVEAL", Modifier.weight(1.2f), active = state.isReveal, onClick = onToggleReveal)
                     RemoteKeyButton("TUTUP", Modifier.weight(1.2f), danger = true, onClick = onClose)

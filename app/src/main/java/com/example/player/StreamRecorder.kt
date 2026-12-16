@@ -37,10 +37,12 @@ data class ActiveRecordingState(
 
 class StreamRecorder(
     private val context: Context,
-    private val client: OkHttpClient,
+    private val clientProvider: () -> OkHttpClient,
     private val repository: IptvRepository,
     private val scope: CoroutineScope
 ) {
+    private val client: OkHttpClient
+        get() = clientProvider()
     private val _state = MutableStateFlow(ActiveRecordingState())
     val state: StateFlow<ActiveRecordingState> = _state.asStateFlow()
 
@@ -61,8 +63,11 @@ class StreamRecorder(
         val mime = if (channel.isRadio) "audio/aac" else "video/mp2t"
         val fileName = "WePlayer_${safeName}_$stamp.$ext"
 
-        val useSaf = settings.recordingStorageMode == RecordingStorageMode.EXTERNAL_SAF &&
-            settings.externalSafTreeUri.isNotBlank()
+        val targetSafUriStr = when (settings.recordingStorageMode) {
+            RecordingStorageMode.EXTERNAL_SAF -> settings.externalSafTreeUri
+            RecordingStorageMode.INTERNAL -> settings.internalSafTreeUri
+        }
+        val useSaf = targetSafUriStr.isNotBlank()
 
         val startedAt = System.currentTimeMillis()
         _state.value = ActiveRecordingState(
@@ -71,7 +76,7 @@ class StreamRecorder(
             startedAtMs = startedAt,
             elapsedMs = 0L,
             bytesWritten = 0L,
-            storageLabel = if (useSaf) "Eksternal" else "Internal"
+            storageLabel = if (settings.recordingStorageMode == RecordingStorageMode.EXTERNAL_SAF) "Eksternal" else "Internal"
         )
 
         tickerJob?.cancel()
@@ -92,7 +97,7 @@ class StreamRecorder(
 
             try {
                 if (useSaf) {
-                    val treeUri = Uri.parse(settings.externalSafTreeUri)
+                    val treeUri = Uri.parse(targetSafUriStr)
                     val dir = DocumentFile.fromTreeUri(context, treeUri)
                     val doc = dir?.createFile(mime, fileName)
                     if (doc != null) {

@@ -7,6 +7,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,10 +20,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subtitles
@@ -57,6 +59,7 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,6 +90,7 @@ import com.example.data.model.Channel
 import com.example.data.model.DecoderEngine
 import com.example.data.model.EpgProgram
 import com.example.data.model.RecordingItem
+import com.example.data.model.RemoteAction
 import com.example.data.model.StreamTechInfo
 import com.example.player.ActiveRecordingState
 import com.example.player.ManagedPlayerInstance
@@ -134,6 +138,10 @@ fun FullscreenPlayerScreen(
     currentProgram: EpgProgram?,
     nextProgram: EpgProgram?,
     upcomingPrograms: List<EpgProgram> = emptyList(),
+    channelPrograms: List<EpgProgram> = emptyList(),
+    showChannelSchedule: Boolean = false,
+    isInPipMode: Boolean = false,
+    onEnterPip: () -> Unit = {},
     onBack: () -> Unit,
     onSelectChannel: (Channel) -> Unit,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
@@ -141,7 +149,8 @@ fun FullscreenPlayerScreen(
     onSelectAudioChannelMode: (AudioChannelMode) -> Unit,
     onToggleRecord: () -> Unit,
     onOpenExternalPlayer: () -> Unit,
-    onOpenEpg: () -> Unit,
+    onOpenChannelSchedule: () -> Unit = {},
+    onCloseChannelSchedule: () -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     val techInfo by playerInstance.techInfo.collectAsStateWithLifecycle()
@@ -161,8 +170,19 @@ fun FullscreenPlayerScreen(
         playerInstance.setTeletextOpen(showTeletextOverlay)
     }
 
-    LaunchedEffect(showOsd, activeDrawer) {
-        if (showOsd && activeDrawer == FullscreenDrawer.NONE) {
+    LaunchedEffect(teletextState.isOpen) {
+        if (teletextState.isOpen != showTeletextOverlay) {
+            showTeletextOverlay = teletextState.isOpen
+        }
+    }
+
+    LaunchedEffect(showOsd, activeDrawer, isInPipMode) {
+        if (isInPipMode) {
+            showOsd = false
+            activeDrawer = FullscreenDrawer.NONE
+            showTeletextOverlay = false
+            showTechDetailsDialog = false
+        } else if (showOsd && activeDrawer == FullscreenDrawer.NONE) {
             delay(settings.osdTimeoutSeconds.coerceAtLeast(3) * 1000L)
             showOsd = false
         }
@@ -174,6 +194,25 @@ fun FullscreenPlayerScreen(
             .background(Color.Black)
             .onPreviewKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown) {
+                    val nativeCode = event.nativeKeyEvent.keyCode
+                    val mapped = settings.remoteMappings.values.firstOrNull {
+                        it.keyCode == nativeCode && it.action != RemoteAction.NONE
+                    }
+                    when (mapped?.action) {
+                        RemoteAction.TOGGLE_OSD -> {
+                            showOsd = !showOsd
+                            return@onPreviewKeyEvent true
+                        }
+                        RemoteAction.OPEN_TELETEXT -> {
+                            showTeletextOverlay = !showTeletextOverlay
+                            return@onPreviewKeyEvent true
+                        }
+                        RemoteAction.ENTER_PIP -> {
+                            onEnterPip()
+                            return@onPreviewKeyEvent true
+                        }
+                        else -> Unit
+                    }
                     when (event.key) {
                         Key.DirectionCenter, Key.Enter, Key.Menu -> {
                             if (activeDrawer == FullscreenDrawer.NONE) {
@@ -185,6 +224,10 @@ fun FullscreenPlayerScreen(
                             when {
                                 showTeletextOverlay -> {
                                     showTeletextOverlay = false
+                                    true
+                                }
+                                showChannelSchedule -> {
+                                    onCloseChannelSchedule()
                                     true
                                 }
                                 activeDrawer != FullscreenDrawer.NONE -> {
@@ -205,7 +248,7 @@ fun FullscreenPlayerScreen(
             .clickable {
                 if (activeDrawer != FullscreenDrawer.NONE) {
                     activeDrawer = FullscreenDrawer.NONE
-                } else {
+                } else if (!showChannelSchedule) {
                     showOsd = !showOsd
                 }
             }
@@ -221,9 +264,9 @@ fun FullscreenPlayerScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Top Back & Recording Indicator when OSD visible
+        // Top Back, PiP & Recording Indicator when OSD visible (hidden in PiP or Channel Schedule)
         AnimatedVisibility(
-            visible = showOsd,
+            visible = showOsd && !isInPipMode && !showChannelSchedule,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -233,24 +276,40 @@ fun FullscreenPlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .statusBarsPadding()
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Surface(
-                    color = Color.Black.copy(alpha = 0.55f),
-                    shape = RoundedCornerShape(24.dp)
-                ) {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("fullscreen_back_button")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(24.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Kembali",
-                            tint = Color.White
-                        )
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("fullscreen_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Kembali",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(24.dp)
+                    ) {
+                        IconButton(
+                            onClick = onEnterPip,
+                            modifier = Modifier.testTag("fullscreen_pip_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PictureInPictureAlt,
+                                contentDescription = "Picture in Picture",
+                                tint = Color.White
+                            )
+                        }
                     }
                 }
 
@@ -258,7 +317,9 @@ fun FullscreenPlayerScreen(
                     Surface(
                         color = CrimsonLive.copy(alpha = 0.92f),
                         shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.clickable { onToggleRecord() }
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onToggleRecord() }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -277,9 +338,9 @@ fun FullscreenPlayerScreen(
             }
         }
 
-        // Bottom Translucent OSD Overlay + Action Bar (matching reference screenshots)
+        // Bottom Translucent OSD Overlay + Action Bar (hidden in PiP or Channel Schedule)
         AnimatedVisibility(
-            visible = showOsd && activeDrawer == FullscreenDrawer.NONE,
+            visible = showOsd && activeDrawer == FullscreenDrawer.NONE && !isInPipMode && !showChannelSchedule,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -334,7 +395,8 @@ fun FullscreenPlayerScreen(
                                     if (subtitleTracks.isNotEmpty() || techInfo.hasTeletext) {
                                         TechBadge("CC ${subtitleTracks.size.coerceAtLeast(1)}")
                                     }
-                                    TechBadge(techInfo.activeDecoder.displayName)
+                                    TechBadge(techInfo.videoFormatShortBadge, testTag = "osd_video_format_badge")
+                                    TechBadge(techInfo.audioFormatShortBadge, testTag = "osd_audio_format_badge")
                                     if (techInfo.audioChannelMode != AudioChannelMode.STEREO) {
                                         TechBadge(techInfo.audioChannelMode.shortLabel, highlight = AmberBright)
                                     }
@@ -457,9 +519,12 @@ fun FullscreenPlayerScreen(
                     )
                     OsdActionButton(
                         icon = Icons.Default.CalendarMonth,
-                        label = "Jadwal",
+                        label = "Jadwal Saluran",
                         testTag = "osd_epg_btn",
-                        onClick = onOpenEpg,
+                        onClick = {
+                            showOsd = false
+                            onOpenChannelSchedule()
+                        },
                         modifier = Modifier.weight(1f)
                     )
                     OsdActionButton(
@@ -490,7 +555,7 @@ fun FullscreenPlayerScreen(
 
         // Right-side Overlays: Parameter / Trek Media / Aspect Ratio / Codec / Channel List
         AnimatedVisibility(
-            visible = activeDrawer != FullscreenDrawer.NONE,
+            visible = activeDrawer != FullscreenDrawer.NONE && !isInPipMode,
             enter = slideInHorizontally { it },
             exit = slideOutHorizontally { it },
             modifier = Modifier.align(Alignment.CenterEnd)
@@ -505,7 +570,6 @@ fun FullscreenPlayerScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .statusBarsPadding()
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
@@ -597,6 +661,18 @@ fun FullscreenPlayerScreen(
                                         subtitle = "${techInfo.resolutionBadge} • Video ${techInfo.videoBitrateBadge} • Audio ${techInfo.audioBitrateBadge}",
                                         testTag = "param_tech_details",
                                         onClick = { showTechDetailsDialog = true }
+                                    )
+                                }
+                                item {
+                                    DrawerMenuRow(
+                                        icon = Icons.Default.PictureInPictureAlt,
+                                        title = "Mode Picture-in-Picture (PiP)",
+                                        subtitle = "Perkecil jendela siaran agar tetap tampil",
+                                        testTag = "param_pip",
+                                        onClick = {
+                                            activeDrawer = FullscreenDrawer.NONE
+                                            onEnterPip()
+                                        }
                                     )
                                 }
                                 item {
@@ -867,14 +943,21 @@ fun FullscreenPlayerScreen(
             }
         }
 
+        // "Jadwal Acara Saluran" overlay rendered over live playing channel background
+        if (showChannelSchedule && !isInPipMode) {
+            ChannelScheduleOverlay(
+                channel = channel,
+                channelPrograms = channelPrograms,
+                settings = settings,
+                onClose = onCloseChannelSchedule
+            )
+        }
+
         // Classic TV-Set Interactive Teletext Screen (P100-P899)
-        if (showTeletextOverlay) {
+        if (showTeletextOverlay && !isInPipMode) {
             TeletextTvOverlay(
                 state = teletextState,
                 channelName = channel?.name ?: playingRecording?.channelName ?: "WePlayer",
-                techInfo = techInfo,
-                currentProgram = currentProgram,
-                upcomingPrograms = upcomingPrograms,
                 onPressDigit = playerInstance::pressTeletextDigit,
                 onSelectPage = playerInstance::selectTeletextPage,
                 onStepPage = playerInstance::stepTeletextPage,
@@ -886,8 +969,8 @@ fun FullscreenPlayerScreen(
         }
     }
 
-    // Detailed Streaming Technical Description Dialog (Spec 7)
-    if (showTechDetailsDialog) {
+    // Detailed Streaming Technical Description Dialog (Spec #8 Video 19 fields & Spec #9 Audio 13 fields)
+    if (showTechDetailsDialog && !isInPipMode) {
         StreamTechDetailsDialog(
             tech = techInfo,
             aspectRatioMode = aspectRatioMode,
@@ -897,10 +980,15 @@ fun FullscreenPlayerScreen(
 }
 
 @Composable
-private fun TechBadge(text: String, highlight: Color = Color.White.copy(alpha = 0.22f)) {
+private fun TechBadge(
+    text: String,
+    highlight: Color = Color.White.copy(alpha = 0.22f),
+    testTag: String = ""
+) {
     Surface(
         color = highlight,
-        shape = RoundedCornerShape(4.dp)
+        shape = RoundedCornerShape(4.dp),
+        modifier = if (testTag.isNotBlank()) Modifier.testTag(testTag) else Modifier
     ) {
         Text(
             text = text,
@@ -922,7 +1010,8 @@ private fun OsdActionButton(
 ) {
     var focused by remember { mutableStateOf(false) }
     Surface(
-        color = if (focused) AmberFocus.copy(alpha = 0.85f) else Color(0x99353F47),
+        color = if (focused) AmberFocus.copy(alpha = 0.9f) else Color(0x99353F47),
+        border = if (focused) BorderStroke(2.dp, AmberBright) else null,
         shape = RoundedCornerShape(6.dp),
         modifier = modifier
             .onFocusChanged { focused = it.isFocused }
@@ -958,11 +1047,12 @@ private fun DrawerMenuRow(
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg = when {
-        focused || highlighted -> SteelFocus.copy(alpha = 0.72f)
+        focused || highlighted -> SteelFocus.copy(alpha = 0.78f)
         else -> Color.Transparent
     }
     Surface(
         color = bg,
+        border = if (focused) BorderStroke(2.dp, AmberBright) else null,
         shape = RoundedCornerShape(6.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -1008,11 +1098,25 @@ private fun TrackChoiceRow(
     testTag: String = "",
     onClick: () -> Unit
 ) {
+    var focused by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
-            .background(if (selected) SteelFocus.copy(alpha = 0.45f) else Color.Transparent)
+            .background(
+                when {
+                    focused -> AmberFocus.copy(alpha = 0.55f)
+                    selected -> SteelFocus.copy(alpha = 0.45f)
+                    else -> Color.Transparent
+                }
+            )
+            .border(
+                width = if (focused) 1.5.dp else 0.dp,
+                color = if (focused) AmberBright else Color.Transparent,
+                shape = RoundedCornerShape(6.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
             .clickable(onClick = onClick)
             .padding(start = 24.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
             .then(if (testTag.isNotBlank()) Modifier.testTag(testTag) else Modifier),
@@ -1022,7 +1126,7 @@ private fun TrackChoiceRow(
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium,
-            color = if (selected) TextPrimary else TextSecondary
+            color = if (selected || focused) TextPrimary else TextSecondary
         )
     }
 }
@@ -1033,24 +1137,94 @@ private fun StreamTechDetailsDialog(
     aspectRatioMode: AspectRatioMode,
     onDismiss: () -> Unit
 ) {
+    val videoRows = listOf(
+        "Video PID" to tech.videoPid,
+        "Format Versi Kompresi Video" to tech.videoFormatVersion,
+        "Format Profil" to tech.videoProfile,
+        "Format Level Video" to tech.videoLevel,
+        "Format Setting Video" to tech.videoFormatSettings,
+        "Codec ID" to tech.videoCodecId,
+        "Besaran Bitrate" to tech.videoBitrateBadge,
+        "Bitrate Mode" to tech.videoBitrateMode,
+        "Display Aspect Ratio" to tech.displayAspectRatio,
+        "Width & Height Video" to tech.widthHeightFormatted,
+        "Frame Rate Video" to tech.frameRateFormatted,
+        "Color Space" to tech.colorSpace,
+        "Chroma subsampling" to tech.chromaSubsampling,
+        "Bit depth" to tech.bitDepth,
+        "Scan type" to tech.scanType,
+        "Scan order" to tech.scanOrder,
+        "Color primaries" to tech.colorPrimaries,
+        "Transfer Characteristics" to tech.transferCharacteristics,
+        "Matrix coefficients" to tech.matrixCoefficients
+    )
+
+    val audioRows = listOf(
+        "Audio PID" to tech.audioPid,
+        "Format Info" to tech.audioFormatInfo,
+        "Format Version" to tech.audioFormatVersion,
+        "Muxing Mode" to tech.audioMuxingMode,
+        "Codec ID" to tech.audioCodecId,
+        "Besaran Bitrate Audio" to tech.audioBitrateBadge,
+        "Bitrate Mode" to tech.audioBitrateMode,
+        "Channel(s) Audio" to tech.audioChannelsFormatted,
+        "Channel Layout" to tech.audioChannelLayout,
+        "Sampling Rate" to tech.sampleRateFormatted,
+        "Frame Rate Audio" to tech.audioFrameRate,
+        "Compression Mode" to tech.audioCompressionMode,
+        "Delay relative to video" to tech.audioDelayRelativeToVideo
+    )
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Deskripsi Teknis Siaran Streaming") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                TechKeyVal("Dekoder Aktif", tech.activeDecoder.displayName)
-                TechKeyVal("Protokol / Kontainer", "${tech.protocol} (${tech.containerOrMime})")
-                TechKeyVal("Video Codec", tech.videoCodec)
-                TechKeyVal("Resolusi & FPS", "${tech.width} × ${tech.height} @ ${if (tech.frameRate > 0f) "${tech.frameRate} fps" else "Auto"}")
-                TechKeyVal("Bitrate Video", tech.videoBitrateBadge)
-                TechKeyVal("Audio Codec", tech.audioCodec)
-                TechKeyVal("Bitrate Audio", tech.audioBitrateBadge)
-                TechKeyVal("Sample Rate & Kanal", "${if (tech.audioSampleRate > 0) "${tech.audioSampleRate} Hz" else "-"} • ${tech.audioChannels} ch (${tech.audioChannelMode.label})")
-                TechKeyVal("Audio Description", if (tech.hasAudioDescription) "Tersedia" else "Tidak terdeteksi")
-                TechKeyVal("Standar Subtitel", tech.subtitleStandards.joinToString(", ").ifBlank { "DVB / ARIB / CEA / TTML / Teletext" })
-                TechKeyVal("Skema DRM", tech.drmScheme)
-                TechKeyVal("Aspek Rasio Layar", aspectRatioMode.label)
-                TechKeyVal("Buffer / Frame Drop", "${tech.bufferedMs} ms / ${tech.droppedFrames} frame")
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .testTag("tech_details_list"),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                item {
+                    Text(
+                        text = "VIDEO (19 Parameter)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AmberBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                items(videoRows) { (k, v) ->
+                    TechKeyVal(k, v)
+                }
+                item {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "AUDIO (13 Parameter)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AmberBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                items(audioRows) { (k, v) ->
+                    TechKeyVal(k, v)
+                }
+                item {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "SISTEM & PEMUTAR",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = AmberBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                item { TechKeyVal("Dekoder Aktif", tech.activeDecoder.displayName) }
+                item { TechKeyVal("Protokol / Kontainer", "${tech.protocol} (${tech.containerOrMime})") }
+                item { TechKeyVal("Audio Description", if (tech.hasAudioDescription) "Tersedia" else "Tidak terdeteksi") }
+                item { TechKeyVal("Standar Subtitel", tech.subtitleStandards.joinToString(", ").ifBlank { "DVB / ARIB / CEA / TTML / Teletext" }) }
+                item { TechKeyVal("Skema DRM", tech.drmScheme) }
+                item { TechKeyVal("Aspek Rasio Layar", aspectRatioMode.label) }
+                item { TechKeyVal("Buffer / Frame Drop", "${tech.bufferedMs} ms / ${tech.droppedFrames} frame") }
             }
         },
         confirmButton = {
@@ -1070,8 +1244,18 @@ private fun TechKeyVal(key: String, value: String) {
             .padding(horizontal = 8.dp, vertical = 5.dp),
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(key, style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+        Text(
+            text = key,
+            style = MaterialTheme.typography.bodyMedium,
+            color = TextSecondary,
+            modifier = Modifier.weight(0.48f)
+        )
         Spacer(Modifier.width(8.dp))
-        Text(value, style = MaterialTheme.typography.labelMedium, color = TextPrimary)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelMedium,
+            color = TextPrimary,
+            modifier = Modifier.weight(0.52f)
+        )
     }
 }

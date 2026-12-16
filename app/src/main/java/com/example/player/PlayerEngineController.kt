@@ -1,10 +1,16 @@
 package com.example.player
 
 import android.content.Context
+import android.media.MediaMetadata
 import android.media.MediaPlayer
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
-import android.view.SurfaceHolder
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
@@ -15,20 +21,33 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.data.model.AudioChannelMode
 import com.example.data.model.AudioTrackInfo
 import com.example.data.model.Channel
@@ -45,15 +64,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.ByteArrayOutputStream
 
 @OptIn(UnstableApi::class)
 class ManagedPlayerInstance(
     private val context: Context,
-    private val okHttpClient: OkHttpClient,
-    private val scope: CoroutineScope
+    private val clientProvider: () -> OkHttpClient,
+    private val scope: CoroutineScope,
+    private val allowMediaSession: Boolean = true
 ) {
+    private val okHttpClient: OkHttpClient
+        get() = clientProvider()
+
     val audioProcessor = ChannelIsolationAudioProcessor()
 
     private val _exoPlayer = MutableStateFlow<ExoPlayer?>(null)
@@ -87,20 +112,51 @@ class ManagedPlayerInstance(
     val teletextState: StateFlow<TeletextSessionState> = _teletextState.asStateFlow()
 
     private var androidMediaPlayer: MediaPlayer? = null
-    private var legacySurfaceHolder: SurfaceHolder? = null
+    private var legacySurface: Surface? = null
     private var activeDecoder: DecoderEngine = DecoderEngine.EXOPLAYER
     private var currentChannel: Channel? = null
     private var lastResolvedStream: ResolvedStream? = null
     private var telemetryJob: Job? = null
     private var loadJob: Job? = null
     private var teletextSnifferJob: Job? = null
+    private var tsProbeJob: Job? = null
     private var ebuTeletextParser = EbuTeletextParser()
+    private var parsedTsMeta: ParsedTsElementaryMetadata? = null
+    private val tsMetaLock = Any()
+    private val tsMetaCaptureBuffer = ByteArrayOutputStream()
+    private var tsMetaParsedOnce = false
+    private val teletextParseLock = Any()
     private var activeTrackGroups: List<Tracks.Group> = emptyList()
     private val liveCueLines = mutableListOf<String>()
     private var measuredBitrateBps: Int = 0
     private var lastTrackVideoBitrateBps: Int = 0
     private var lastTrackAudioBitrateBps: Int = 0
     private var activeBandwidthMeter: DefaultBandwidthMeter? = null
+
+    private var mediaSessionEnabled: Boolean = allowMediaSession
+    private var mediaSession: MediaSession? = null
+    private var onMediaNext: (() -> Unit)? = null
+    private var onMediaPrev: (() -> Unit)? = null
+    private var onMediaStopSession: (() -> Unit)? = null
+
+    fun setMediaSessionNavigationCallbacks(
+        onNext: () -> Unit,
+        onPrev: () -> Unit,
+        onStopSession: () -> Unit
+    ) {
+        onMediaNext = onNext
+        onMediaPrev = onPrev
+        onMediaStopSession = onStopSession
+    }
+
+    fun setMediaSessionEnabled(enabled: Boolean) {
+        mediaSessionEnabled = enabled && allowMediaSession
+        if (!mediaSessionEnabled) {
+            releaseMediaSession()
+        } else if (currentChannel != null && (_exoPlayer.value != null || androidMediaPlayer != null)) {
+            syncMediaSession()
+        }
+    }
 
     fun setAudioChannelMode(mode: AudioChannelMode) {
         audioProcessor.mode = mode
@@ -113,10 +169,10 @@ class ManagedPlayerInstance(
         runCatching { androidMediaPlayer?.setVolume(vol, vol) }
     }
 
-    fun attachLegacySurface(holder: SurfaceHolder?) {
-        legacySurfaceHolder = holder
+    fun attachLegacySurface(surface: Surface?) {
+        legacySurface = surface
         runCatching {
-            if (holder != null) androidMediaPlayer?.setDisplay(holder)
+            androidMediaPlayer?.setSurface(surface)
         }
     }
 
@@ -136,11 +192,16 @@ class ManagedPlayerInstance(
             isRadio = false
         )
         loadJob?.cancel()
+        currentChannel = fakeChannel
+        resetSessionParsers()
+        syncMediaSession(PlaybackState.STATE_BUFFERING)
+        loadJob?.cancel()
         loadJob = scope.launch {
             val uri = if (isExternalSaf) Uri.parse(uriOrPath) else Uri.fromFile(java.io.File(uriOrPath))
+            val s = uri.toString()
             prepareExoPlayer(
                 channel = fakeChannel,
-                resolved = ResolvedStream(uri.toString(), null, "Rekaman Lokal", emptyMap()),
+                resolved = ResolvedStream(s, s, null, "Rekaman Lokal", emptyMap()),
                 decoder = if (decoder == DecoderEngine.MEDIA_PLAYER || decoder == DecoderEngine.MEDIA_PLAYER_PLUS) {
                     DecoderEngine.EXOPLAYER
                 } else decoder,
@@ -160,17 +221,21 @@ class ManagedPlayerInstance(
         audioProcessor.mode = audioMode
         _errorMessage.value = null
         _isBuffering.value = true
+        resetSessionParsers()
+        syncMediaSession(PlaybackState.STATE_BUFFERING)
 
         loadJob?.cancel()
         teletextSnifferJob?.cancel()
-        ebuTeletextParser = EbuTeletextParser()
-        liveCueLines.clear()
+        tsProbeJob?.cancel()
         _teletextState.value = _teletextState.value.copy(
+            currentPage = 100,
+            digitBuffer = "",
+            hasManualPageSelection = false,
             livePages = emptyMap(),
             liveCueLines = emptyList(),
             hasLiveEbuSignal = false,
             hasLiveCuesSignal = false,
-            signalStatusText = "Memuat sinyal siaran..."
+            signalStatusText = "Menunggu sinyal Teletext bawaan streaming..."
         )
         loadJob = scope.launch {
             val resolved = StreamResolver.resolve(channel, okHttpClient)
@@ -194,6 +259,18 @@ class ManagedPlayerInstance(
         }
     }
 
+    private fun resetSessionParsers() {
+        parsedTsMeta = null
+        synchronized(tsMetaLock) {
+            tsMetaCaptureBuffer.reset()
+            tsMetaParsedOnce = false
+        }
+        synchronized(teletextParseLock) {
+            ebuTeletextParser = EbuTeletextParser()
+        }
+        liveCueLines.clear()
+    }
+
     private fun prepareLegacyMediaPlayer(resolved: ResolvedStream, decoder: DecoderEngine) {
         releaseExoOnly()
         releaseLegacyOnly()
@@ -205,6 +282,7 @@ class ManagedPlayerInstance(
                     _isBuffering.value = false
                     _isPlaying.value = true
                     start()
+                    syncMediaSession(PlaybackState.STATE_PLAYING)
                     _techInfo.value = _techInfo.value.copy(
                         width = videoWidth,
                         height = videoHeight,
@@ -213,17 +291,19 @@ class ManagedPlayerInstance(
                 }
                 setOnErrorListener { _, what, extra ->
                     _isBuffering.value = false
+                    syncMediaSession(PlaybackState.STATE_ERROR)
                     _errorMessage.value = "MediaPlayer error ($what/$extra) — coba ganti codec ke ExoPlayer"
                     true
                 }
                 val uri = Uri.parse(resolved.resolvedUrl)
                 setDataSource(context, uri, resolved.headers)
-                legacySurfaceHolder?.let { setDisplay(it) }
+                legacySurface?.let { setSurface(it) }
                 prepareAsync()
             }
             androidMediaPlayer = mp
         } catch (e: Exception) {
             _isBuffering.value = false
+            syncMediaSession(PlaybackState.STATE_ERROR)
             _errorMessage.value = e.message ?: "Gagal membuka stream di MediaPlayer"
         }
     }
@@ -232,7 +312,10 @@ class ManagedPlayerInstance(
         channel: Channel,
         resolved: ResolvedStream,
         decoder: DecoderEngine,
-        preferAudioDescription: Boolean
+        preferAudioDescription: Boolean,
+        retryAttempt: Int = 0,
+        containerFallbackAttempt: Int = 0,
+        forceNoCookies: Boolean = false
     ) {
         releaseLegacyOnly()
         releaseExoOnly()
@@ -241,14 +324,26 @@ class ManagedPlayerInstance(
         val drmConfig = ClearKeyDrmHelper.parseChannelDrm(channel)
         val localClearKeyManager = ClearKeyDrmHelper.buildLocalClearKeyManager(drmConfig)
 
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient).apply {
-            if (resolved.headers.isNotEmpty()) {
-                setDefaultRequestProperties(resolved.headers)
+        val clientForPlayback = if (forceNoCookies) {
+            okHttpClient.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+        } else {
+            okHttpClient
+        }
+        val ua = resolved.headers.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?: StreamResolver.DEFAULT_BROWSER_UA
+        val extraProperties = resolved.headers
+            .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+
+        val httpFactory = OkHttpDataSource.Factory(clientForPlayback).apply {
+            if (extraProperties.isNotEmpty()) {
+                setDefaultRequestProperties(extraProperties)
             }
-            val ua = resolved.headers["User-Agent"] ?: "WePlayer-IPTV/1.0"
             setUserAgent(ua)
         }
 
+        val audioCapabilities = AudioCapabilities.getCapabilities(context, AudioAttributes.DEFAULT, null)
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -256,12 +351,38 @@ class ManagedPlayerInstance(
                 enableAudioTrackPlaybackParams: Boolean
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
+                    .setAudioCapabilities(audioCapabilities)
                     .setAudioProcessors(arrayOf(audioProcessor))
-                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableFloatOutput(true)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
             }
+
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>
+            ) {
+                // Handle MPEG-1/2 Audio Layer II (MP2) in software when needed without invoking c2.android.mp3.decoder
+                out.add(MpegLayer2AudioRenderer(eventHandler, eventListener, audioSink))
+                super.buildAudioRenderers(
+                    context,
+                    extensionRendererMode,
+                    mediaCodecSelector,
+                    enableDecoderFallback,
+                    audioSink,
+                    eventHandler,
+                    eventListener,
+                    out
+                )
+            }
         }.apply {
+            setEnableDecoderFallback(true)
             when (decoder) {
                 DecoderEngine.FFMPEG -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
                 DecoderEngine.MEDIACODEC -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
@@ -273,7 +394,9 @@ class ManagedPlayerInstance(
                         if (omx.isNotEmpty()) omx + all.filterNot { it in omx } else all
                     }
                 }
-                else -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                else -> {
+                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                }
             }
         }
 
@@ -281,15 +404,44 @@ class ManagedPlayerInstance(
             val paramsBuilder = buildUponParameters()
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedSampleRateAdaptiveness(true)
+                .setAllowAudioMixedChannelCountAdaptiveness(true)
             if (preferAudioDescription) {
                 paramsBuilder.setPreferredAudioRoleFlags(C.ROLE_FLAG_DESCRIBES_VIDEO)
             }
             setParameters(paramsBuilder)
         }
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory).apply {
-            if (localClearKeyManager != null) {
-                setDrmSessionManagerProvider { localClearKeyManager }
+        val upstreamBaseFactory = DefaultDataSource.Factory(context, httpFactory)
+        val tappedDataSourceFactory = DataSource.Factory {
+            TsTapDataSource(upstreamBaseFactory.createDataSource()) { chunk ->
+                handleTappedTsChunk(chunk)
+            }
+        }
+
+        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
+            DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setTsExtractorFlags(tsFlags)
+            .setTsExtractorTimestampSearchBytes(1_000_000)
+
+        val mediaSourceFactory = if (resolved.mimeType == MimeTypes.APPLICATION_M3U8) {
+            HlsMediaSource.Factory(tappedDataSourceFactory)
+                .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))
+                .setAllowChunklessPreparation(true)
+                .apply {
+                    if (localClearKeyManager != null) {
+                        setDrmSessionManagerProvider { localClearKeyManager }
+                    }
+                }
+        } else {
+            DefaultMediaSourceFactory(tappedDataSourceFactory, extractorsFactory).apply {
+                if (localClearKeyManager != null) {
+                    setDrmSessionManagerProvider { localClearKeyManager }
+                }
             }
         }
 
@@ -318,16 +470,30 @@ class ManagedPlayerInstance(
         ClearKeyDrmHelper.applyToMediaItemBuilder(mediaItemBuilder, drmConfig)
 
         player.addListener(object : Player.Listener {
+            private var tsProbedThisSession = false
+            private var audioDisabledAfterError = false
+
             override fun onPlaybackStateChanged(playbackState: Int) {
                 _isBuffering.value = playbackState == Player.STATE_BUFFERING
                 _isPlaying.value = player.isPlaying
-                if (playbackState == Player.STATE_READY) {
-                    updateTracksAndTech(player, drmConfig?.schemeLabel ?: "Bebas Enkripsi (FTA)")
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> syncMediaSession(PlaybackState.STATE_BUFFERING)
+                    Player.STATE_READY -> {
+                        _errorMessage.value = null
+                        updateTracksAndTech(player, drmConfig?.schemeLabel ?: "Bebas Enkripsi (FTA)")
+                        syncMediaSession(if (player.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED)
+                        if (!tsProbedThisSession && resolved.resolvedUrl.contains(".m3u8", ignoreCase = true)) {
+                            tsProbedThisSession = true
+                            probeTsMetadataIfHttp(resolved)
+                        }
+                    }
+                    Player.STATE_ENDED -> syncMediaSession(PlaybackState.STATE_STOPPED)
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
+                syncMediaSession(if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED)
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -355,8 +521,141 @@ class ManagedPlayerInstance(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val httpCode = findInvalidResponseCode(error)
+                if (httpCode != null && httpCode in setOf(400, 401, 403, 406) && retryAttempt < 3) {
+                    val nextAttempt = retryAttempt + 1
+                    val nextResolved: ResolvedStream
+                    val nextNoCookies: Boolean
+                    when (nextAttempt) {
+                        1 -> {
+                            val keptRef = resolved.headers["Referer"]
+                            val h = buildMap<String, String> {
+                                put("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
+                                put("Accept", "*/*")
+                                if (!keptRef.isNullOrBlank()) put("Referer", keptRef)
+                            }
+                            nextResolved = resolved.copy(
+                                resolvedUrl = resolved.originalUrl,
+                                headers = h
+                            )
+                            nextNoCookies = false
+                        }
+                        2 -> {
+                            nextResolved = resolved.copy(
+                                resolvedUrl = resolved.originalUrl,
+                                headers = mapOf(
+                                    "User-Agent" to "Lavf/60.16.100",
+                                    "Accept" to "*/*"
+                                )
+                            )
+                            nextNoCookies = true
+                        }
+                        else -> {
+                            nextResolved = resolved.copy(
+                                resolvedUrl = resolved.originalUrl,
+                                mimeType = null,
+                                headers = mapOf(
+                                    "User-Agent" to "Dalvik/2.1.0 (Linux; U; Android 13)",
+                                    "Accept" to "*/*"
+                                )
+                            )
+                            nextNoCookies = true
+                        }
+                    }
+                    lastResolvedStream = nextResolved
+                    loadJob?.cancel()
+                    loadJob = scope.launch {
+                        prepareExoPlayer(
+                            channel = channel,
+                            resolved = nextResolved,
+                            decoder = decoder,
+                            preferAudioDescription = preferAudioDescription,
+                            retryAttempt = nextAttempt,
+                            containerFallbackAttempt = containerFallbackAttempt,
+                            forceNoCookies = nextNoCookies
+                        )
+                    }
+                    return
+                }
+
+                // Retry briefly when HDHomeRun / TVHeadend / KonomiTV tuner or encoder is warming up (502/503/504)
+                if (httpCode != null && httpCode in setOf(502, 503, 504) && retryAttempt < 2) {
+                    val nextAttempt = retryAttempt + 1
+                    loadJob?.cancel()
+                    loadJob = scope.launch {
+                        delay(700L)
+                        prepareExoPlayer(
+                            channel = channel,
+                            resolved = resolved,
+                            decoder = decoder,
+                            preferAudioDescription = preferAudioDescription,
+                            retryAttempt = nextAttempt,
+                            containerFallbackAttempt = containerFallbackAttempt,
+                            forceNoCookies = forceNoCookies
+                        )
+                    }
+                    return
+                }
+
+                // Container / manifest mismatch fallback (e.g., Astra /play/ without .m3u8 or mislabeled MPEG-TS)
+                val isContainerOrManifestError = error.errorCode in setOf(
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+                ) || hasUnrecognizedInputFormat(error)
+                if (isContainerOrManifestError && containerFallbackAttempt < 2) {
+                    val nextMime = when {
+                        containerFallbackAttempt == 0 && resolved.mimeType == MimeTypes.VIDEO_MP2T ->
+                            MimeTypes.APPLICATION_M3U8
+                        containerFallbackAttempt == 0 && resolved.mimeType == MimeTypes.APPLICATION_M3U8 ->
+                            MimeTypes.VIDEO_MP2T
+                        containerFallbackAttempt == 0 -> MimeTypes.VIDEO_MP2T
+                        else -> null
+                    }
+                    val nextResolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        mimeType = nextMime
+                    )
+                    lastResolvedStream = nextResolved
+                    loadJob?.cancel()
+                    loadJob = scope.launch {
+                        prepareExoPlayer(
+                            channel = channel,
+                            resolved = nextResolved,
+                            decoder = decoder,
+                            preferAudioDescription = preferAudioDescription,
+                            retryAttempt = retryAttempt,
+                            containerFallbackAttempt = containerFallbackAttempt + 1,
+                            forceNoCookies = forceNoCookies
+                        )
+                    }
+                    return
+                }
+
+                val exoErr = error as? ExoPlaybackException
+                val failedMime = exoErr?.rendererFormat?.sampleMimeType.orEmpty()
+                if (!audioDisabledAfterError &&
+                    exoErr != null &&
+                    exoErr.type == ExoPlaybackException.TYPE_RENDERER &&
+                    failedMime.startsWith("audio/")
+                ) {
+                    audioDisabledAfterError = true
+                    trackSelector.setParameters(
+                        trackSelector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+                    )
+                    player.prepare()
+                    player.playWhenReady = true
+                    _errorMessage.value = "Dekoder audio ($failedMime) tidak tersedia — memutar video"
+                    return
+                }
                 _isBuffering.value = false
-                _errorMessage.value = "Playback error (${error.errorCodeName}): ${error.message ?: "Stream tidak tersedia"}"
+                syncMediaSession(PlaybackState.STATE_ERROR)
+                _errorMessage.value = if (httpCode != null) {
+                    "Server menolak akses stream (HTTP $httpCode)"
+                } else {
+                    "Playback error (${error.errorCodeName}): ${error.message ?: "Stream tidak tersedia"}"
+                }
             }
         })
 
@@ -409,10 +708,10 @@ class ManagedPlayerInstance(
             }
         })
 
-        player.setMediaItem(mediaItemBuilder.build())
-        player.prepare()
-        player.playWhenReady = true
         _exoPlayer.value = player
+        player.setMediaItem(mediaItemBuilder.build())
+        player.playWhenReady = true
+        player.prepare()
 
         startTelemetryPolling(player, drmConfig?.schemeLabel ?: "Bebas Enkripsi (FTA)")
     }
@@ -540,6 +839,12 @@ class ManagedPlayerInstance(
             activeBandwidthMeter?.bitrateEstimate?.toInt()?.takeIf { it in 8_000..100_000_000 } ?: 0
         }
 
+        val channels = (aFmt?.channelCount ?: selectedAudio?.channels ?: 0).coerceAtLeast(0)
+        val sampleRate = (aFmt?.sampleRate ?: selectedAudio?.sampleRate ?: 0).coerceAtLeast(0)
+        val tsMeta = parsedTsMeta
+        val vFields = StreamMediaMetadataExtractor.deriveVideoFields(vFmt, tsMeta, width, height)
+        val aFields = StreamMediaMetadataExtractor.deriveAudioFields(aFmt, tsMeta, channels, sampleRate)
+
         _techInfo.value = _techInfo.value.copy(
             activeDecoder = activeDecoder,
             videoCodec = vFmt?.sampleMimeType ?: selectedVideo?.codec ?: "-",
@@ -550,16 +855,74 @@ class ManagedPlayerInstance(
             audioCodec = aFmt?.sampleMimeType ?: selectedAudio?.codec ?: "-",
             audioBitrateBps = aBitrate,
             measuredStreamBitrateBps = effectiveMeasuredBitrate,
-            audioSampleRate = (aFmt?.sampleRate ?: selectedAudio?.sampleRate ?: 0).coerceAtLeast(0),
-            audioChannels = (aFmt?.channelCount ?: selectedAudio?.channels ?: 0).coerceAtLeast(0),
+            audioSampleRate = sampleRate,
+            audioChannels = channels,
             audioChannelMode = audioProcessor.mode,
             hasAudioDescription = aList.any { it.isAudioDescription },
             subtitleStandards = sList.map { it.standardTag }.distinct(),
             hasTeletext = sList.any { it.isTeletext },
             drmScheme = drmLabel,
             droppedFrames = player.videoDecoderCounters?.droppedBufferCount ?: 0,
-            bufferedMs = player.totalBufferedDuration
+            bufferedMs = player.totalBufferedDuration,
+            videoPid = vFields["pid"] ?: "-",
+            videoFormatVersion = vFields["version"] ?: "-",
+            videoProfile = vFields["profile"] ?: "-",
+            videoLevel = vFields["level"] ?: "-",
+            videoFormatSettings = vFields["settings"] ?: "-",
+            videoCodecId = vFields["codecId"] ?: "-",
+            videoBitrateMode = vFields["bitrateMode"] ?: "-",
+            displayAspectRatio = vFields["dar"] ?: "-",
+            colorSpace = vFields["colorSpace"] ?: "-",
+            chromaSubsampling = vFields["chroma"] ?: "-",
+            bitDepth = vFields["bitDepth"] ?: "-",
+            scanType = vFields["scanType"] ?: "-",
+            scanOrder = vFields["scanOrder"] ?: "-",
+            colorPrimaries = vFields["primaries"] ?: "-",
+            transferCharacteristics = vFields["transfer"] ?: "-",
+            matrixCoefficients = vFields["matrix"] ?: "-",
+            audioPid = aFields["pid"] ?: "-",
+            audioFormatInfo = aFields["formatInfo"] ?: "-",
+            audioFormatVersion = aFields["formatVersion"] ?: "-",
+            audioMuxingMode = aFields["muxMode"] ?: "-",
+            audioCodecId = aFields["codecId"] ?: "-",
+            audioBitrateMode = aFields["bitrateMode"] ?: "-",
+            audioChannelLayout = aFields["layout"] ?: "-",
+            audioFrameRate = aFields["fps"] ?: "-",
+            audioCompressionMode = aFields["compression"] ?: "-",
+            audioDelayRelativeToVideo = aFields["delay"] ?: "-"
         )
+    }
+
+    private fun probeTsMetadataIfHttp(resolved: ResolvedStream) {
+        val url = resolved.resolvedUrl
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
+        tsProbeJob?.cancel()
+        tsProbeJob = scope.launch(Dispatchers.IO) {
+            runCatching {
+                val targetTsUrl = resolveSegmentUrlForTeletext(url, resolved.headers)
+                val reqBuilder = Request.Builder().url(targetTsUrl)
+                resolved.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+                okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        val stream = resp.body?.byteStream()
+                        if (stream != null && !contentType.contains("mpegurl")) {
+                            val collected = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(16 * 1024)
+                            while (collected.size() < 240 * 1024) {
+                                val r = stream.read(buf)
+                                if (r <= 0) break
+                                collected.write(buf, 0, r)
+                            }
+                            val parsed = StreamMediaMetadataExtractor.parseTsSegment(collected.toByteArray())
+                            if (parsed.videoPid != null || parsed.audioPid != null) {
+                                parsedTsMeta = parsed
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun classifySubtitleStandard(fmt: Format): String {
@@ -641,7 +1004,8 @@ class ManagedPlayerInstance(
         val normalized = page.coerceIn(100, 899)
         _teletextState.value = _teletextState.value.copy(
             currentPage = normalized,
-            digitBuffer = ""
+            digitBuffer = "",
+            hasManualPageSelection = true
         )
     }
 
@@ -653,7 +1017,8 @@ class ManagedPlayerInstance(
             val target = nextBuf.toIntOrNull()?.coerceIn(100, 899) ?: cur.currentPage
             _teletextState.value = cur.copy(
                 currentPage = target,
-                digitBuffer = ""
+                digitBuffer = "",
+                hasManualPageSelection = true
             )
         } else {
             _teletextState.value = cur.copy(digitBuffer = nextBuf)
@@ -662,15 +1027,24 @@ class ManagedPlayerInstance(
 
     fun stepTeletextPage(delta: Int) {
         val cur = _teletextState.value
-        val known = (setOf(100, 200, 300, 777, 888) + cur.livePages.keys).sorted()
-        val target = if (cur.livePages.size >= 2) {
-            val idx = known.indexOf(cur.currentPage)
-            if (idx >= 0) known[(idx + delta + known.size) % known.size]
-            else (cur.currentPage + delta).coerceIn(100, 899)
+        val streamPages = buildSet {
+            addAll(cur.livePages.keys)
+            if (cur.hasLiveCuesSignal) add(888)
+        }.sorted()
+        val target = if (streamPages.size >= 2) {
+            val idx = streamPages.indexOf(cur.currentPage)
+            if (idx >= 0) streamPages[(idx + delta + streamPages.size) % streamPages.size]
+            else streamPages.first()
+        } else if (streamPages.size == 1) {
+            streamPages.first()
         } else {
             (cur.currentPage + delta).coerceIn(100, 899)
         }
-        _teletextState.value = cur.copy(currentPage = target, digitBuffer = "")
+        _teletextState.value = cur.copy(
+            currentPage = target,
+            digitBuffer = "",
+            hasManualPageSelection = true
+        )
     }
 
     fun toggleTeletextHold() {
@@ -685,65 +1059,73 @@ class ManagedPlayerInstance(
         _teletextState.value = _teletextState.value.copy(isReveal = !_teletextState.value.isReveal)
     }
 
-    private fun startTeletextReader() {
-        val resolved = lastResolvedStream ?: return
-        val url = resolved.resolvedUrl
-        if (!url.startsWith("http://", ignoreCase = true) &&
-            !url.startsWith("https://", ignoreCase = true)
-        ) {
-            _teletextState.value = _teletextState.value.copy(
-                signalStatusText = "Mode Teletext Lokal (EPG / Teknis / Teks)"
-            )
-            return
+    private fun handleTappedTsChunk(chunk: ByteArray) {
+        if (chunk.isEmpty()) return
+
+        // Capture up to 240 KB once per stream to inspect PAT/PMT/PIDs/scan order/PTS delay without opening a second HTTP connection
+        if (!tsMetaParsedOnce) {
+            var batchToParse: ByteArray? = null
+            synchronized(tsMetaLock) {
+                if (!tsMetaParsedOnce) {
+                    if (tsMetaCaptureBuffer.size() < 240 * 1024) {
+                        val space = (240 * 1024) - tsMetaCaptureBuffer.size()
+                        tsMetaCaptureBuffer.write(chunk, 0, minOf(chunk.size, space))
+                    }
+                    if (tsMetaCaptureBuffer.size() >= 96 * 1024) {
+                        tsMetaParsedOnce = true
+                        batchToParse = tsMetaCaptureBuffer.toByteArray()
+                        tsMetaCaptureBuffer.reset()
+                    }
+                }
+            }
+            if (batchToParse != null) {
+                val bytes = batchToParse!!
+                scope.launch(Dispatchers.Default) {
+                    val parsed = StreamMediaMetadataExtractor.parseTsSegment(bytes)
+                    if (parsed.videoPid != null || parsed.audioPid != null) {
+                        parsedTsMeta = parsed
+                    }
+                }
+            }
         }
 
-        teletextSnifferJob?.cancel()
-        teletextSnifferJob = scope.launch(Dispatchers.IO) {
-            while (isActive && _teletextState.value.isOpen) {
-                if (!_teletextState.value.isHold) {
-                    runCatching {
-                        val targetTsUrl = resolveSegmentUrlForTeletext(url, resolved.headers)
-                        val reqBuilder = Request.Builder().url(targetTsUrl)
-                        resolved.headers.forEach { (k, v) -> reqBuilder.addHeader(k, v) }
-                        val call = okHttpClient.newCall(reqBuilder.build())
-                        call.execute().use { resp ->
-                            if (resp.isSuccessful) {
-                                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                                val stream = resp.body?.byteStream()
-                                if (stream != null && !contentType.contains("mpegurl")) {
-                                    val buffer = ByteArray(16 * 1024)
-                                    var totalRead = 0
-                                    val maxSampleBytes = 320 * 1024
-                                    while (isActive && _teletextState.value.isOpen && totalRead < maxSampleBytes) {
-                                        val read = stream.read(buffer)
-                                        if (read <= 0) break
-                                        totalRead += read
-                                        val pages = ebuTeletextParser.feedTsBytes(buffer.copyOf(read))
-                                        if (pages.isNotEmpty() && !_teletextState.value.isHold) {
-                                            _teletextState.value = _teletextState.value.copy(
-                                                livePages = pages,
-                                                hasLiveEbuSignal = true,
-                                                signalStatusText = "EBU Teletext Aktif (${pages.size} hal. DVB)"
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+        // Feed live EBU Teletext packets directly from ExoPlayer's active TS stream
+        val curState = _teletextState.value
+        if (curState.isOpen && !curState.isHold) {
+            scope.launch(Dispatchers.Default) {
+                val pages = synchronized(teletextParseLock) {
+                    ebuTeletextParser.feedTsBytes(chunk)
+                }
+                if (pages.isNotEmpty()) {
+                    val latest = _teletextState.value
+                    if (!latest.isHold) {
+                        val autoPage = if (!latest.hasManualPageSelection && !pages.containsKey(latest.currentPage)) {
+                            pages.keys.sorted().firstOrNull() ?: latest.currentPage
+                        } else {
+                            latest.currentPage
                         }
-                    }
-                    val cur = _teletextState.value
-                    if (!cur.hasLiveEbuSignal && !cur.hasLiveCuesSignal) {
-                        _teletextState.value = cur.copy(
-                            signalStatusText = if (_subtitleTracks.value.isNotEmpty()) {
-                                "Trek teks siaran siap • Tekan 888"
-                            } else {
-                                "Siap • Indeks, EPG (200), Teknis (300)"
-                            }
+                        _teletextState.value = latest.copy(
+                            currentPage = autoPage,
+                            livePages = pages,
+                            hasLiveEbuSignal = true,
+                            signalStatusText = "EBU Teletext Aktif (${pages.size} hal. stream)"
                         )
                     }
                 }
-                delay(4500L)
             }
+        }
+    }
+
+    private fun startTeletextReader() {
+        val cur = _teletextState.value
+        if (!cur.hasLiveEbuSignal && !cur.hasLiveCuesSignal) {
+            _teletextState.value = cur.copy(
+                signalStatusText = if (_subtitleTracks.value.isNotEmpty()) {
+                    "Trek teks siaran siap • Tekan 888"
+                } else {
+                    "Menunggu paket EBU Teletext (PES 0xBD) dari stream..."
+                }
+            )
         }
     }
 
@@ -751,7 +1133,7 @@ class ManagedPlayerInstance(
         val lower = streamUrl.lowercase()
         if (!lower.contains(".m3u8")) return streamUrl
         val reqBuilder = Request.Builder().url(streamUrl)
-        headers.forEach { (k, v) -> reqBuilder.addHeader(k, v) }
+        headers.forEach { (k, v) -> reqBuilder.header(k, v) }
         val playlistBody = okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) return streamUrl
             resp.body?.string()?.take(131_072).orEmpty()
@@ -763,7 +1145,7 @@ class ManagedPlayerInstance(
         }.getOrDefault(candidate)
         return if (resolvedUri.lowercase().contains(".m3u8")) {
             val subBuilder = Request.Builder().url(resolvedUri)
-            headers.forEach { (k, v) -> subBuilder.addHeader(k, v) }
+            headers.forEach { (k, v) -> subBuilder.header(k, v) }
             val subBody = okHttpClient.newCall(subBuilder.build()).execute().use { r2 ->
                 if (!r2.isSuccessful) return resolvedUri
                 r2.body?.string()?.take(131_072).orEmpty()
@@ -777,6 +1159,130 @@ class ManagedPlayerInstance(
         }
     }
 
+    private fun findInvalidResponseCode(error: Throwable?): Int? {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 10) {
+            if (cur is HttpDataSource.InvalidResponseCodeException) {
+                return cur.responseCode
+            }
+            cur = cur.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun hasUnrecognizedInputFormat(error: Throwable?): Boolean {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 10) {
+            if (cur is UnrecognizedInputFormatException) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun ensureMediaSession(): MediaSession? {
+        if (!allowMediaSession || !mediaSessionEnabled) return null
+        mediaSession?.let { return it }
+        return runCatching {
+            val session = MediaSession(context, "WePlayerSession")
+            session.setCallback(
+                object : MediaSession.Callback() {
+                    override fun onPlay() {
+                        val player = _exoPlayer.value
+                        if (player != null) {
+                            player.play()
+                        } else {
+                            runCatching { androidMediaPlayer?.start() }
+                            _isPlaying.value = true
+                            syncMediaSession(PlaybackState.STATE_PLAYING)
+                        }
+                    }
+
+                    override fun onPause() {
+                        val player = _exoPlayer.value
+                        if (player != null) {
+                            player.pause()
+                        } else {
+                            runCatching { androidMediaPlayer?.pause() }
+                            _isPlaying.value = false
+                            syncMediaSession(PlaybackState.STATE_PAUSED)
+                        }
+                    }
+
+                    override fun onStop() {
+                        onMediaStopSession?.invoke() ?: stopAndRelease()
+                    }
+
+                    override fun onSkipToNext() {
+                        onMediaNext?.invoke()
+                    }
+
+                    override fun onSkipToPrevious() {
+                        onMediaPrev?.invoke()
+                    }
+                },
+                Handler(Looper.getMainLooper())
+            )
+            session.isActive = true
+            mediaSession = session
+            session
+        }.getOrNull()
+    }
+
+    private fun syncMediaSession(stateOverride: Int? = null) {
+        if (!allowMediaSession || !mediaSessionEnabled) {
+            releaseMediaSession()
+            return
+        }
+        val session = ensureMediaSession() ?: return
+        val ch = currentChannel
+        val stateCode = stateOverride ?: when {
+            _isBuffering.value -> PlaybackState.STATE_BUFFERING
+            _isPlaying.value -> PlaybackState.STATE_PLAYING
+            else -> PlaybackState.STATE_PAUSED
+        }
+        val actions = PlaybackState.ACTION_PLAY or
+            PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or
+            PlaybackState.ACTION_STOP or
+            PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS
+        val pbState = PlaybackState.Builder()
+            .setActions(actions)
+            .setState(stateCode, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1.0f)
+            .build()
+        session.setPlaybackState(pbState)
+
+        if (ch != null) {
+            val meta = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, ch.name)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, ch.name)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, ch.groupTitle.ifBlank { "WePlayer" })
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, ch.groupTitle)
+                .build()
+            session.setMetadata(meta)
+        }
+        session.isActive = true
+    }
+
+    private fun releaseMediaSession() {
+        val old = mediaSession ?: return
+        mediaSession = null
+        runCatching {
+            val stopped = PlaybackState.Builder()
+                .setState(PlaybackState.STATE_STOPPED, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 0f)
+                .build()
+            old.setPlaybackState(stopped)
+            old.isActive = false
+            old.release()
+        }
+    }
+
     fun togglePlayPause() {
         _exoPlayer.value?.let {
             if (it.isPlaying) it.pause() else it.play()
@@ -786,9 +1292,11 @@ class ManagedPlayerInstance(
             if (it.isPlaying) {
                 it.pause()
                 _isPlaying.value = false
+                syncMediaSession(PlaybackState.STATE_PAUSED)
             } else {
                 it.start()
                 _isPlaying.value = true
+                syncMediaSession(PlaybackState.STATE_PLAYING)
             }
         }
     }
@@ -797,21 +1305,91 @@ class ManagedPlayerInstance(
         loadJob?.cancel()
         telemetryJob?.cancel()
         teletextSnifferJob?.cancel()
+        tsProbeJob?.cancel()
         releaseExoOnly()
         releaseLegacyOnly()
+        releaseMediaSession()
         _isPlaying.value = false
         _isBuffering.value = false
     }
 
     private fun releaseExoOnly() {
         telemetryJob?.cancel()
-        _exoPlayer.value?.release()
+        val oldPlayer = _exoPlayer.value
         _exoPlayer.value = null
+        if (oldPlayer != null) {
+            runCatching {
+                oldPlayer.playWhenReady = false
+                oldPlayer.stop()
+                oldPlayer.clearVideoSurface()
+                oldPlayer.release()
+            }
+        }
     }
 
     private fun releaseLegacyOnly() {
+        runCatching { androidMediaPlayer?.setSurface(null) }
         runCatching { androidMediaPlayer?.stop() }
         runCatching { androidMediaPlayer?.release() }
         androidMediaPlayer = null
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class TsTapDataSource(
+    private val upstream: DataSource,
+    private val onTsChunk: (ByteArray) -> Unit
+) : DataSource {
+
+    private var looksLikeTs: Boolean? = null
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        upstream.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        looksLikeTs = null
+        return upstream.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val bytesRead = upstream.read(buffer, offset, length)
+        if (bytesRead > 0) {
+            if (looksLikeTs == null) {
+                looksLikeTs = detectTsSignature(buffer, offset, bytesRead)
+            }
+            if (looksLikeTs == true) {
+                val copy = ByteArray(bytesRead)
+                System.arraycopy(buffer, offset, copy, 0, bytesRead)
+                onTsChunk(copy)
+            }
+        }
+        return bytesRead
+    }
+
+    override fun getUri(): Uri? = upstream.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
+
+    override fun close() {
+        looksLikeTs = null
+        upstream.close()
+    }
+
+    private fun detectTsSignature(buf: ByteArray, off: Int, len: Int): Boolean? {
+        if (len < 16) return null
+        val first = buf[off].toInt() and 0xFF
+        // Ignore UTF-8 text playlists / XML manifests (#EXTM3U, <MPD, etc.)
+        if (first == '#'.code || first == '<'.code || first == '{'.code) return false
+        for (i in 0 until minOf(len, 512)) {
+            if ((buf[off + i].toInt() and 0xFF) == 0x47) {
+                if (i + 188 < len) {
+                    if ((buf[off + i + 188].toInt() and 0xFF) == 0x47) return true
+                } else if (i == 0) {
+                    return true
+                }
+            }
+        }
+        return if (len >= 512) false else null
     }
 }

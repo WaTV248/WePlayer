@@ -9,10 +9,10 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ProviderDao {
-    @Query("SELECT * FROM providers ORDER BY id DESC")
+    @Query("SELECT * FROM providers ORDER BY id ASC")
     fun observeAll(): Flow<List<ProviderEntity>>
 
-    @Query("SELECT * FROM providers")
+    @Query("SELECT * FROM providers ORDER BY id ASC")
     suspend fun getAll(): List<ProviderEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -32,7 +32,7 @@ interface ChannelDao {
         SELECT c.* FROM channels c
         INNER JOIN providers p ON c.providerId = p.id
         WHERE p.isEnabled = 1
-        ORDER BY c.channelNumber ASC, c.name ASC
+        ORDER BY p.id ASC, c.channelNumber ASC, c.name ASC
         """
     )
     fun observeEnabledChannels(): Flow<List<ChannelEntity>>
