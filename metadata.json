@@ -1,0 +1,8 @@
+{
+  "name": "WePlayer",
+  "description": "Pemutar IPTV lengkap untuk Android TV dan smartphone dengan dukungan siaran TV & radio, multi-layar, EPG XMLTV, perekaman siaran, multi-dekoder, serta kontrol parental.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
