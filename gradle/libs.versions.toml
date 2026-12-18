@@ -42,6 +42,7 @@ credentials = "1.5.0"
 googleid = "1.1.1"
 media3 = "1.11.1"
 documentfile = "1.1.0"
+libvlc = "3.7.8"
 
 
 [libraries]
@@ -105,6 +106,7 @@ androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.re
 androidx-media3-datasource-okhttp = { group = "androidx.media3", name = "media3-datasource-okhttp", version.ref = "media3" }
 androidx-media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
 androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "documentfile" }
+libvlc-all = { group = "org.videolan.android", name = "libvlc-all", version.ref = "libvlc" }
 
 
 [plugins]

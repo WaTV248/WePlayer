@@ -4,9 +4,14 @@ import androidx.media3.common.MimeTypes
 import com.example.data.model.AppOrientationMode
 import com.example.data.model.AppSettings
 import com.example.data.model.Channel
+import com.example.data.model.DecoderAccelerationMode
+import com.example.data.model.DecoderEngine
+import com.example.data.model.DeinterlaceMode
 import com.example.data.model.RemoteAction
 import com.example.data.model.ChannelSortMode
+import com.example.data.model.HardwareCodecQualityMode
 import com.example.data.model.Provider
+import com.example.data.model.StreamBufferSizeMode
 import com.example.data.model.StreamTechInfo
 import com.example.data.model.defaultRemoteMappings
 import com.example.data.parser.BlindSearchMode
@@ -14,9 +19,11 @@ import com.example.data.parser.M3uParser
 import com.example.data.parser.XmltvParser
 import com.example.player.ClearKeyDrmHelper
 import com.example.player.EbuTeletextParser
+import com.example.player.EngineMediaCodecCatalog
 import com.example.player.HttpNetworkHelper
 import com.example.player.Mp2FrameDecoder
 import com.example.player.StreamMediaMetadataExtractor
+import com.example.player.StreamPlaybackStatus
 import com.example.player.StreamResolver
 import com.example.player.TeletextColor
 import com.example.player.TeletextMagazineRenderer
@@ -115,10 +122,15 @@ class IptvParserAndDrmTest {
             videoBitrateBps = 4_500_000,
             audioBitrateBps = 192_000
         )
-        assertEquals("4.50 Mbps", explicit.videoBitrateBadge)
+        assertEquals("4500 kbps", explicit.videoBitrateBadge)
         assertEquals("192 kbps", explicit.audioBitrateBadge)
         assertEquals("HEVC", explicit.videoFormatShortBadge)
         assertEquals("E-AC-3", explicit.audioFormatShortBadge)
+
+        val uhd4k = StreamTechInfo(width = 3840, height = 2160, frameRate = 50f, videoBitrateBps = 18_500_000)
+        assertEquals("4K", uhd4k.resolutionBadge)
+        assertEquals("50", uhd4k.fpsBadge)
+        assertEquals("18500 kbps", uhd4k.videoBitrateBadge)
 
         val mp2Tech = StreamTechInfo(videoCodec = "video/avc", audioCodec = "audio/mpeg-L2")
         assertEquals("H.264", mp2Tech.videoFormatShortBadge)
@@ -144,7 +156,8 @@ class IptvParserAndDrmTest {
             audioBitrateBps = 128_000,
             measuredStreamBitrateBps = 2_628_000
         )
-        assertEquals("2.50 Mbps", measuredFallback.videoBitrateBadge)
+        // Strict Content Bitrate: measuredStreamBitrateBps (demuxed data size estimate) MUST NOT override 0 content bitrate
+        assertEquals("0 kbps", measuredFallback.videoBitrateBadge)
         assertEquals("128 kbps", measuredFallback.audioBitrateBadge)
 
         val unknownBitrate = StreamTechInfo()
@@ -612,5 +625,441 @@ class IptvParserAndDrmTest {
         val defaultSettings = AppSettings()
         assertFalse(defaultSettings.allowInvalidSsl)
         assertTrue(defaultSettings.mediaSessionEnabled)
+    }
+
+    @Test
+    fun parseM3u_identifiesRadioWithoutExplicitTypeTag_andKeepsTvSeparate() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 type="radio" group-title="Umum",RRI Pro 1
+            https://example.com/rri1.m3u8
+            #EXTINF:-1 group-title="Musik & WebRadio",Prambors 102.2 FM
+            https://example.com/prambors.aac
+            #EXTINF:-1 group-title="Nasional",TVRI Nasional
+            https://example.com/tvri.m3u8
+            #EXTINF:-1 group-title="Berita",Radio Elshinta TV
+            https://example.com/elshintatv.m3u8
+        """.trimIndent()
+
+        val parsed = M3uParser.parse(ByteArrayInputStream(m3u.toByteArray()), providerId = 10L)
+        assertEquals(4, parsed.channels.size)
+        assertTrue(parsed.channels[0].isRadio)
+        assertTrue(parsed.channels[1].isRadio)
+        assertFalse(parsed.channels[2].isRadio)
+        assertFalse(parsed.channels[3].isRadio)
+
+        assertTrue(StreamPlaybackStatus.entries.contains(StreamPlaybackStatus.RECONNECTING))
+        assertTrue(StreamPlaybackStatus.entries.contains(StreamPlaybackStatus.LIVE))
+    }
+
+    @Test
+    fun decoderAndDeinterlaceSettings_haveSafeDefaults_andStreamTechInfoBadges() {
+        val defaults = AppSettings()
+        assertEquals(DecoderAccelerationMode.AUTO, defaults.decoderAccelerationMode)
+        assertEquals(DeinterlaceMode.AUTO, defaults.deinterlaceMode)
+
+        val interlacedHw = StreamTechInfo(
+            scanType = "Interlaced",
+            videoDecoderName = "c2.qti.avc.decoder",
+            isHardwareVideoDecoder = true,
+            accelerationMode = DecoderAccelerationMode.HARDWARE,
+            deinterlaceMode = DeinterlaceMode.AUTO
+        )
+        assertTrue(interlacedHw.isInterlacedStream)
+        assertEquals("HW", interlacedHw.decoderAccelBadge)
+        assertTrue(interlacedHw.deinterlaceStatusLabel.contains("Aktif"))
+
+        val swFallback = StreamTechInfo(
+            videoDecoderName = "c2.android.hevc.decoder",
+            isHardwareVideoDecoder = false,
+            accelerationMode = DecoderAccelerationMode.SOFTWARE,
+            deinterlaceMode = DeinterlaceMode.OFF
+        )
+        assertFalse(swFallback.isInterlacedStream)
+        assertEquals("SW", swFallback.decoderAccelBadge)
+        assertEquals("Nonaktif (TextureView)", swFallback.deinterlaceStatusLabel)
+    }
+
+    @Test
+    fun engineMediaCodecCatalog_containsAll22AudioAnd23VideoCodecs_andRanksProperly() {
+        assertEquals(22, EngineMediaCodecCatalog.AUDIO_CODECS.size)
+        assertEquals(23, EngineMediaCodecCatalog.VIDEO_CODECS.size)
+
+        assertEquals("OMX.ffmpeg.atrial.decoder", EngineMediaCodecCatalog.AUDIO_CODECS.first().name)
+        assertEquals("audio/ffmpeg", EngineMediaCodecCatalog.AUDIO_CODECS.first().mimeType)
+        assertEquals("OMX.google.gsm.decoder", EngineMediaCodecCatalog.AUDIO_CODECS.last().name)
+        assertEquals("audio/gsm", EngineMediaCodecCatalog.AUDIO_CODECS.last().mimeType)
+
+        assertEquals("OMX.ffmpeg.vtrial.decoder", EngineMediaCodecCatalog.VIDEO_CODECS.first().name)
+        assertEquals("video/ffmpeg", EngineMediaCodecCatalog.VIDEO_CODECS.first().mimeType)
+        assertEquals("c2.android.av1.decoder", EngineMediaCodecCatalog.VIDEO_CODECS.last().name)
+        assertEquals("video/av01", EngineMediaCodecCatalog.VIDEO_CODECS.last().mimeType)
+        assertTrue(EngineMediaCodecCatalog.VIDEO_CODECS.any { it.name == "OMX.qcom.video.decoder.hevc" && it.mimeType == "video/hevc" })
+        assertTrue(EngineMediaCodecCatalog.VIDEO_CODECS.any { it.name == "c2.android.av1-dav1d.decoder" && it.mimeType == "video/av01" })
+
+        val avcCandidates = listOf("c2.android.avc.decoder", "OMX.google.h264.decoder", "OMX.qcom.video.decoder.avc")
+        val hwRanked = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = avcCandidates,
+            nameOf = { it },
+            isHardwareFlag = { it.contains("qcom") },
+            isSoftwareFlag = { it.startsWith("c2.android.") || it.startsWith("OMX.google.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.HARDWARE
+        )
+        assertEquals("OMX.qcom.video.decoder.avc", hwRanked.first())
+
+        val swRanked = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = avcCandidates,
+            nameOf = { it },
+            isHardwareFlag = { it.contains("qcom") },
+            isSoftwareFlag = { it.startsWith("c2.android.") || it.startsWith("OMX.google.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.SOFTWARE
+        )
+        assertEquals("c2.android.avc.decoder", swRanked.first())
+
+        val ffmpegRanked = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "audio/mpeg",
+            items = listOf("OMX.google.mp3.decoder", "c2.android.mp3.decoder", "OMX.ffmpeg.atrial.decoder"),
+            nameOf = { it },
+            isHardwareFlag = { false },
+            isSoftwareFlag = { true },
+            decoder = DecoderEngine.FFMPEG,
+            accelMode = DecoderAccelerationMode.AUTO
+        )
+        assertEquals("OMX.ffmpeg.atrial.decoder", ffmpegRanked.first())
+
+        val snapshot = EngineMediaCodecCatalog.buildSnapshot(
+            setOf("OMX.qcom.video.decoder.avc", "c2.android.aac.decoder", "c2.qti.avc.decoder")
+        )
+        assertEquals(45, snapshot.totalEngineCount)
+        assertEquals(2, snapshot.activeDeviceMatchesCount)
+        assertEquals(listOf("c2.qti.avc.decoder"), snapshot.extraDeviceDecoders)
+    }
+
+    @Test
+    fun parseM3u_extractsHttpUserAgentFromAllPlaylistTags_andStreamResolverAppliesIt() {
+        val m3u = """
+            #EXTM3U user-agent="GlobalPlayer/1.0"
+            #EXTINF:-1 group-title="Global",CH Global UA
+            https://example.com/ch1.m3u8
+            #EXTINF:-1 user-agent="TiviMate/4.7" group-title="Custom",CH Extinf UA
+            https://example.com/ch2.m3u8
+            #EXTINF:-1 user-agent="IgnoredUA/0.1",CH VLCOPT UA
+            #EXTVLCOPT:http-user-agent=VLC/3.0.20 LibVLC/3.0.20
+            https://example.com/ch3.ts
+            #EXTINF:-1,CH EXTHTTP UA
+            #EXTHTTP:{"User-Agent":"Kodi/21.0","Referer":"https://tv.example.com/"}
+            https://example.com/ch4.m3u8
+            #EXTINF:-1,CH Pipe UA
+            https://example.com/ch5.m3u8|User-Agent=PipeUA/9.0&Referer=https://ref.example.com/
+        """.trimIndent()
+
+        val parsed = M3uParser.parse(ByteArrayInputStream(m3u.toByteArray()), providerId = 42L)
+        assertEquals(5, parsed.channels.size)
+
+        assertEquals("GlobalPlayer/1.0", parsed.channels[0].userAgent)
+        assertEquals("TiviMate/4.7", parsed.channels[1].userAgent)
+        assertEquals("VLC/3.0.20 LibVLC/3.0.20", parsed.channels[2].userAgent)
+        assertEquals("Kodi/21.0", parsed.channels[3].userAgent)
+        assertEquals("https://tv.example.com/", parsed.channels[3].referer)
+        assertEquals("PipeUA/9.0", parsed.channels[4].userAgent)
+        assertEquals("https://ref.example.com/", parsed.channels[4].referer)
+        assertEquals("https://example.com/ch5.m3u8", parsed.channels[4].streamUrl)
+
+        val headersCh2 = StreamResolver.buildHeaders(parsed.channels[1], parsed.channels[1].streamUrl)
+        assertEquals("TiviMate/4.7", headersCh2["User-Agent"])
+
+        val headersCh5 = StreamResolver.buildHeaders(parsed.channels[4], parsed.channels[4].streamUrl)
+        assertEquals("PipeUA/9.0", headersCh5["User-Agent"])
+        assertEquals("https://ref.example.com/", headersCh5["Referer"])
+    }
+
+    @Test
+    fun hardwareQuality_amlogic_andStreamBufferSize_modesAreValidAndPrioritized() {
+        val defaults = AppSettings()
+        assertEquals(HardwareCodecQualityMode.AUTO, defaults.hardwareCodecQualityMode)
+        assertFalse(defaults.amlogicCodecEnabled)
+        assertEquals(StreamBufferSizeMode.DEFAULT, defaults.streamBufferSizeMode)
+
+        // ExoPlayer DefaultLoadControl invariant: maxBufferMs >= minBufferMs >= rebufferMs >= playbackMs > 0
+        for (buf in StreamBufferSizeMode.entries) {
+            assertTrue("${buf.name} playbackMs > 0", buf.playbackMs > 0)
+            assertTrue("${buf.name} rebufferMs >= playbackMs", buf.rebufferMs >= buf.playbackMs)
+            assertTrue("${buf.name} minBufferMs >= rebufferMs", buf.minBufferMs >= buf.rebufferMs)
+            assertTrue("${buf.name} maxBufferMs >= minBufferMs", buf.maxBufferMs >= buf.minBufferMs)
+            assertTrue("${buf.name} liveTargetOffsetMs > 0", buf.liveTargetOffsetMs > 0L)
+            assertTrue("${buf.name} liveMaxOffsetMs >= liveTargetOffsetMs", buf.liveMaxOffsetMs >= buf.liveTargetOffsetMs)
+        }
+
+        val hwPlusInfo = StreamTechInfo(
+            videoDecoderName = "c2.qti.hevc.decoder",
+            isHardwareVideoDecoder = true,
+            accelerationMode = DecoderAccelerationMode.HARDWARE_PLUS,
+            hardwareQualityMode = HardwareCodecQualityMode.BEST_MATCH,
+            amlogicCodecEnabled = true,
+            streamBufferSizeMode = StreamBufferSizeMode.INCREASED,
+            droppedFrames = 2
+        )
+        assertEquals("HW+", hwPlusInfo.decoderAccelBadge)
+        assertEquals(2, hwPlusInfo.droppedFrames)
+
+        val candidates = listOf(
+            "c2.android.hevc.decoder",
+            "OMX.qcom.video.decoder.hevc",
+            "c2.qti.hevc.decoder",
+            "OMX.amlogic.hevc.decoder"
+        )
+        val amlogicRanked = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/hevc",
+            items = candidates,
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.HARDWARE_PLUS,
+            qualityMode = HardwareCodecQualityMode.BEST_MATCH,
+            amlogicEnabled = true
+        )
+        assertEquals("OMX.amlogic.hevc.decoder", amlogicRanked.first())
+
+        val bestMatchRanked = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/hevc",
+            items = listOf("c2.android.hevc.decoder", "OMX.qcom.video.decoder.hevc", "c2.qti.hevc.decoder"),
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.HARDWARE,
+            qualityMode = HardwareCodecQualityMode.BEST_MATCH,
+            amlogicEnabled = false
+        )
+        assertEquals("c2.qti.hevc.decoder", bestMatchRanked.first())
+    }
+
+    @Test
+    fun parseM3u_extractsVlcOptUserAgentOriginAndReferrer_andStreamResolverAppliesHeaders() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 group-title="Global",CH VLC Headers
+            #EXTVLCOPT:http-user-agent=VLC/3.0.21 LibVLC/3.7.8
+            #EXTVLCOPT:http-origin=https://player.tv.example.com
+            #EXTVLCOPT:http-referrer=https://player.tv.example.com/live/embed.html
+            https://cdn.example.com/live/stream.m3u8
+            #EXTINF:-1 group-title="Alt",CH Alias Referer
+            #EXTVLCOPT:http-referer=https://alias.example.com/watch
+            https://cdn.example.com/live/alt.ts
+            #EXTINF:-1 type="playlist" group-title="Nested",Nested Constrained
+            #EXTVLCOPT:http-user-agent=NestedUA/1.0
+            #EXTVLCOPT:http-origin=https://nested-origin.example.com
+            #EXTVLCOPT:http-referrer=https://nested-ref.example.com/
+            https://cdn.example.com/playlists/sub.m3u
+        """.trimIndent()
+
+        val parsed = M3uParser.parse(ByteArrayInputStream(m3u.toByteArray()), providerId = 99L)
+        assertEquals(2, parsed.channels.size)
+        assertEquals(1, parsed.nestedPlaylists.size)
+
+        val ch1 = parsed.channels[0]
+        assertEquals("VLC/3.0.21 LibVLC/3.7.8", ch1.userAgent)
+        assertEquals("https://player.tv.example.com/live/embed.html", ch1.referer)
+        val headers1 = StreamResolver.buildHeaders(ch1, ch1.streamUrl)
+        assertEquals("VLC/3.0.21 LibVLC/3.7.8", headers1["User-Agent"])
+        assertEquals("https://player.tv.example.com", headers1["Origin"])
+        assertEquals("https://player.tv.example.com/live/embed.html", headers1["Referer"])
+
+        val ch2 = parsed.channels[1]
+        assertEquals("https://alias.example.com/watch", ch2.referer)
+        val headers2 = StreamResolver.buildHeaders(ch2, ch2.streamUrl)
+        assertEquals("https://alias.example.com/watch", headers2["Referer"])
+
+        val nested = parsed.nestedPlaylists[0]
+        assertEquals("NestedUA/1.0", nested.userAgent)
+        assertEquals("https://nested-origin.example.com", nested.origin)
+        assertEquals("https://nested-ref.example.com/", nested.referer)
+    }
+
+    @Test
+    fun libVlcEngine_and45CodecToggles_andBuiltInHardwareDefaults() {
+        assertTrue(DecoderEngine.entries.contains(DecoderEngine.LIBVLC))
+        assertEquals("libvlc", DecoderEngine.LIBVLC.id)
+
+        val defaults = AppSettings()
+        assertTrue(defaults.useDeviceBuiltInHardware)
+        assertTrue(defaults.disabledEngineCodecs.isEmpty())
+
+        val disabled = setOf("OMX.qcom.video.decoder.avc", "c2.android.aac.decoder")
+        val snapshot = EngineMediaCodecCatalog.buildSnapshot(
+            deviceDecoderNames = setOf("OMX.qcom.video.decoder.avc", "c2.qti.avc.decoder"),
+            disabledCodecNames = disabled
+        )
+        assertEquals(45, snapshot.totalEngineCount)
+        assertEquals(43, snapshot.enabledEngineCount)
+        assertFalse(snapshot.videoCodecs.first { it.spec.name == "OMX.qcom.video.decoder.avc" }.isEnabledInSettings)
+        assertFalse(snapshot.audioCodecs.first { it.spec.name == "c2.android.aac.decoder" }.isEnabledInSettings)
+
+        val rankedWithDisabledAndBuiltInHw = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = listOf("OMX.qcom.video.decoder.avc", "c2.android.avc.decoder", "c2.qti.avc.decoder"),
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.AUTO,
+            preferBuiltInHardware = true,
+            disabledCodecNames = setOf("OMX.qcom.video.decoder.avc")
+        )
+        assertFalse(rankedWithDisabledAndBuiltInHw.contains("OMX.qcom.video.decoder.avc"))
+        assertEquals("c2.qti.avc.decoder", rankedWithDisabledAndBuiltInHw.first())
+    }
+
+    @Test
+    fun contentBitrate_computesFromTsElementaryStream_andIgnoresDemuxedByteEstimate() {
+        fun makeTsPacket(pid: Int, pusi: Boolean, payload: ByteArray): ByteArray {
+            val pkt = ByteArray(188) { 0xFF.toByte() }
+            pkt[0] = 0x47
+            pkt[1] = (((if (pusi) 0x40 else 0x00) or ((pid ushr 8) and 0x1F))).toByte()
+            pkt[2] = (pid and 0xFF).toByte()
+            pkt[3] = 0x10
+            System.arraycopy(payload, 0, pkt, 4, minOf(184, payload.size))
+            return pkt
+        }
+
+        fun encodePts(pts90k: Long): ByteArray {
+            val b0 = (0x21 or (((pts90k ushr 29) and 0x0E).toInt())).toByte()
+            val b1 = ((pts90k ushr 22) and 0xFF).toByte()
+            val b2 = ((((pts90k ushr 14) and 0xFE) or 0x01)).toByte()
+            val b3 = ((pts90k ushr 7) and 0xFF).toByte()
+            val b4 = ((((pts90k shl 1) and 0xFE) or 0x01)).toByte()
+            return byteArrayOf(b0, b1, b2, b3, b4)
+        }
+
+        val patSection = byteArrayOf(
+            0x00, 0x00, 0xB0.toByte(), 0x0D,
+            0x00, 0x01, 0xC1.toByte(), 0x00, 0x00,
+            0x00, 0x01, 0xE1.toByte(), 0x00,
+            0x00, 0x00, 0x00, 0x00
+        )
+        val pmtSection = byteArrayOf(
+            0x00, 0x02, 0xB0.toByte(), 0x17,
+            0x00, 0x01, 0xC1.toByte(), 0x00, 0x00,
+            0xE1.toByte(), 0x01, 0xF0.toByte(), 0x00,
+            0x1B, 0xE1.toByte(), 0x01, 0xF0.toByte(), 0x00, // H.264 video PID 0x0101
+            0x04, 0xE1.toByte(), 0x02, 0xF0.toByte(), 0x00, // MP2 audio PID 0x0102
+            0x00, 0x00, 0x00, 0x00
+        )
+
+        fun videoPesWithPts(pts90k: Long, esPayloadBytes: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(byteArrayOf(0x00, 0x00, 0x01, 0xE0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x80.toByte(), 0x05))
+            out.write(encodePts(pts90k))
+            out.write(ByteArray(esPayloadBytes) { 0x11 })
+            return out.toByteArray()
+        }
+
+        val audioPes = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x00, 0x00, 0x01, 0xC0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x80.toByte(), 0x05))
+            write(encodePts(90_000L))
+            // MPEG-1 Layer II, 192 kbps, 48 kHz header: FF FD A4 00
+            write(byteArrayOf(0xFF.toByte(), 0xFD.toByte(), 0xA4.toByte(), 0x00))
+        }.toByteArray()
+
+        val tsBytes = ByteArrayOutputStream().apply {
+            write(makeTsPacket(0x0000, true, patSection))
+            write(makeTsPacket(0x0100, true, pmtSection))
+            // 25 video PES frames over 1 second span (deltaPts = 90_000) with continuation packets -> ~150+ kbps ES content bitrate
+            for (i in 0 until 26) {
+                write(makeTsPacket(0x0101, true, videoPesWithPts(90_000L + i * 3_600L, 170)))
+                write(makeTsPacket(0x0101, false, ByteArray(184) { 0x22 }))
+                write(makeTsPacket(0x0101, false, ByteArray(184) { 0x33 }))
+                write(makeTsPacket(0x0101, false, ByteArray(184) { 0x44 }))
+            }
+            write(makeTsPacket(0x0102, true, audioPes))
+        }.toByteArray()
+
+        val parsed = StreamMediaMetadataExtractor.parseTsSegment(tsBytes)
+        assertNotNull(parsed.videoContentBitrateBps)
+        assertTrue(parsed.videoContentBitrateBps!! >= 100_000)
+        assertEquals(192_000, parsed.audioContentBitrateBps)
+    }
+
+    @Test
+    fun quarantineAndDiagnostics_prioritizesStableC2DecodersAndSafeSwFallback() {
+        val defaults = AppSettings()
+        assertFalse(defaults.showDebugOverlay)
+
+        val candidates = listOf(
+            "OMX.google.h264.decoder",
+            "OMX.qcom.video.decoder.avc",
+            "c2.qti.avc.decoder",
+            "c2.android.avc.decoder"
+        )
+
+        // 1. Prioritize stable c2.* vendor HW decoder over legacy OMX HW in AUTO/HARDWARE
+        val initialRanked = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = candidates,
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") && !it.startsWith("OMX.google.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") || it.startsWith("OMX.google.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.AUTO,
+            preferBuiltInHardware = true
+        )
+        assertEquals("c2.qti.avc.decoder", initialRanked.first())
+
+        // 2. Quarantining failing HW decoder removes it and moves to remaining HW codec
+        val afterFirstFailure = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = candidates,
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") && !it.startsWith("OMX.google.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") || it.startsWith("OMX.google.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.HARDWARE,
+            quarantinedCodecNames = setOf("c2.qti.avc.decoder")
+        )
+        assertFalse(afterFirstFailure.contains("c2.qti.avc.decoder"))
+        assertEquals("OMX.qcom.video.decoder.avc", afterFirstFailure.first())
+
+        // 3. When all HW codecs fail/quarantined, fall back cleanly to SW codecs
+        val swFallback = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = candidates,
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") && !it.startsWith("OMX.google.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") || it.startsWith("OMX.google.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.SOFTWARE,
+            quarantinedCodecNames = setOf("c2.qti.avc.decoder", "OMX.qcom.video.decoder.avc")
+        )
+        assertEquals("c2.android.avc.decoder", swFallback.first())
+
+        // 4. Even if everything is quarantined, rankCodecItems still preserves SW safety net
+        val allQuarantinedSafetyNet = EngineMediaCodecCatalog.rankCodecItems(
+            mimeType = "video/avc",
+            items = candidates,
+            nameOf = { it },
+            isHardwareFlag = { !it.startsWith("c2.android.") && !it.startsWith("OMX.google.") },
+            isSoftwareFlag = { it.startsWith("c2.android.") || it.startsWith("OMX.google.") },
+            decoder = DecoderEngine.EXOPLAYER,
+            accelMode = DecoderAccelerationMode.AUTO,
+            quarantinedCodecNames = candidates.toSet()
+        )
+        assertTrue(allQuarantinedSafetyNet.isNotEmpty())
+        assertTrue(EngineMediaCodecCatalog.isSoftwareCodecName(allQuarantinedSafetyNet.first()))
+
+        // 5. Verify diagnostic fields on StreamTechInfo
+        val diagInfo = StreamTechInfo(
+            videoDecoderName = "c2.android.avc.decoder",
+            isHardwareVideoDecoder = false,
+            bufferStateLabel = "Siap (Play)",
+            decoderFallbackReason = "Fallback SW: HW freeze > 4s"
+        )
+        assertEquals("SW", diagInfo.decoderAccelBadge)
+        assertEquals("Siap (Play)", diagInfo.bufferStateLabel)
+        assertEquals("Fallback SW: HW freeze > 4s", diagInfo.decoderFallbackReason)
     }
 }

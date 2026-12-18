@@ -101,15 +101,22 @@ import com.example.data.model.AspectRatioMode
 import com.example.data.model.AudioChannelMode
 import com.example.data.model.BlindSearchCandidate
 import com.example.data.model.ChannelSortMode
+import com.example.data.model.DecoderAccelerationMode
 import com.example.data.model.DecoderEngine
+import com.example.data.model.DeinterlaceMode
+import com.example.data.model.HardwareCodecQualityMode
 import com.example.data.model.Provider
 import com.example.data.model.RecordingStorageMode
 import com.example.data.model.RemoteAction
 import com.example.data.model.RemoteButtonMapping
 import com.example.data.model.RemoteButtonSlot
+import com.example.data.model.StreamBufferSizeMode
 import com.example.data.model.VisualStylePreset
 import com.example.data.model.defaultRemoteMappings
 import com.example.data.parser.BlindSearchMode
+import com.example.player.EngineCodecCatalogSnapshot
+import com.example.player.EngineCodecStatusItem
+import com.example.player.EngineMediaCodecCatalog
 import com.example.ui.BlindSearchUiState
 import com.example.ui.theme.AmberBright
 import com.example.ui.theme.AmberFocus
@@ -147,6 +154,7 @@ fun SettingsDrawerOverlay(
     isImporting: Boolean,
     blindSearchState: BlindSearchUiState,
     deviceCodecs: List<String>,
+    codecCatalog: EngineCodecCatalogSnapshot = EngineMediaCodecCatalog.buildSnapshot(emptySet()),
     onClose: () -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onAddM3uUrl: (String, String, String) -> Unit,
@@ -162,7 +170,9 @@ fun SettingsDrawerOverlay(
     onClearEpg: () -> Unit,
     onPickInternalRecordingTree: (Uri) -> Unit,
     onPickExternalRecordingTree: (Uri) -> Unit,
-    onScanRecordingFolders: () -> Unit
+    onScanRecordingFolders: () -> Unit,
+    onToggleEngineCodec: (String, Boolean) -> Unit = { _, _ -> },
+    onEnableAllEngineCodecs: () -> Unit = {}
 ) {
     var activeSection by remember(initialSection) { mutableStateOf(initialSection) }
     var searchExpanded by remember { mutableStateOf(false) }
@@ -272,11 +282,11 @@ fun SettingsDrawerOverlay(
                             Triple(SettingsSection.GAYA_VISUAL, Icons.Default.Palette, "${settings.visualStyle.label} • ${settings.orientationMode.label}"),
                             Triple(SettingsSection.DAFTAR_PENGATURAN, Icons.Default.FormatListNumbered, settings.channelSortMode.label),
                             Triple(SettingsSection.ANTARMUKA_PEMAIN, Icons.Default.PlayCircleOutline, "OSD ${settings.osdTimeoutSeconds}s • ${settings.defaultAspectRatio.label}"),
-                            Triple(SettingsSection.PEMAIN, Icons.Default.SlowMotionVideo, "${settings.defaultDecoder.displayName} • ${settings.defaultAudioChannelMode.shortLabel}"),
+                            Triple(SettingsSection.PEMAIN, Icons.Default.SlowMotionVideo, "${settings.decoderAccelerationMode.shortLabel} • ${settings.hardwareCodecQualityMode.shortLabel} • Buf ${settings.streamBufferSizeMode.label}"),
                             Triple(SettingsSection.PERPUSTAKAAN_MEDIA, Icons.Default.PermMedia, settings.recordingStorageMode.label),
                             Triple(SettingsSection.TELEGUIDE_EPG, Icons.Default.CalendarMonth, "$epgCount jadwal tersimpan"),
                             Triple(SettingsSection.PEMETAAN_TOMBOL, Icons.Default.Gamepad, "Atur ulang tombol remote TV & D-pad"),
-                            Triple(SettingsSection.PENGATURAN_LANJUTAN, Icons.Default.Build, "Parental Lock (${settings.parentalMinAgeRating}+), Status Aplikasi")
+                            Triple(SettingsSection.PENGATURAN_LANJUTAN, Icons.Default.Build, "Parental Lock (${settings.parentalMinAgeRating}+), Daftar Media Codec (${codecCatalog.totalEngineCount})")
                         ).filter {
                             searchText.isBlank() ||
                                 it.first.title.contains(searchText, true) ||
@@ -423,6 +433,15 @@ fun SettingsDrawerOverlay(
                                 )
                             }
                             item {
+                                SettingsSwitchRow(
+                                    title = "Overlay Debug Pemutar",
+                                    subtitle = "Tampilkan dekoder aktif (HW/SW), MIME, resolusi/FPS, frame drop, dan status buffer",
+                                    checked = settings.showDebugOverlay,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(showDebugOverlay = v) } },
+                                    modifier = Modifier.testTag("settings_debug_overlay_switch")
+                                )
+                            }
+                            item {
                                 HorizontalDivider(color = DividerSubtle)
                                 Text("Rasio Aspek Layar Penuh Bawaan", style = MaterialTheme.typography.titleMedium, color = accent)
                             }
@@ -439,6 +458,78 @@ fun SettingsDrawerOverlay(
                     SettingsSection.PEMAIN -> {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             item {
+                                SettingsSwitchRow(
+                                    title = "Gunakan Perangkat Keras Bawaan Perangkat",
+                                    subtitle = "Putar streaming menggunakan dekoder hardware bawaan SoC perangkat dengan FPS terkunci stabil",
+                                    checked = settings.useDeviceBuiltInHardware,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(useDeviceBuiltInHardware = v) } },
+                                    modifier = Modifier.testTag("settings_use_device_hw_switch")
+                                )
+                                HorizontalDivider(color = DividerSubtle)
+                            }
+                            item {
+                                Text("Mode Akselerasi Dekoder (AVC / H.264 / HEVC)", style = MaterialTheme.typography.titleMedium, color = accent)
+                            }
+                            items(DecoderAccelerationMode.entries) { accel ->
+                                SettingsRadioRow(
+                                    label = accel.label,
+                                    subtitle = accel.subtitle,
+                                    selected = settings.decoderAccelerationMode == accel,
+                                    testTag = "settings_accel_${accel.id}",
+                                    onClick = { onUpdateSettings { it.copy(decoderAccelerationMode = accel) } }
+                                )
+                            }
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
+                                Text("Deinterlacing Siaran Interlaced (1080i / 576i)", style = MaterialTheme.typography.titleMedium, color = accent)
+                            }
+                            items(DeinterlaceMode.entries) { deint ->
+                                SettingsRadioRow(
+                                    label = deint.label,
+                                    subtitle = deint.subtitle,
+                                    selected = settings.deinterlaceMode == deint,
+                                    testTag = "settings_deinterlace_${deint.id}",
+                                    onClick = { onUpdateSettings { it.copy(deinterlaceMode = deint) } }
+                                )
+                            }
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
+                                Text("Kualitas Codec Perangkat Keras", style = MaterialTheme.typography.titleMedium, color = accent)
+                            }
+                            items(HardwareCodecQualityMode.entries) { quality ->
+                                SettingsRadioRow(
+                                    label = quality.label,
+                                    subtitle = quality.subtitle,
+                                    selected = settings.hardwareCodecQualityMode == quality,
+                                    testTag = "settings_hw_quality_${quality.id}",
+                                    onClick = { onUpdateSettings { it.copy(hardwareCodecQualityMode = quality) } }
+                                )
+                            }
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
+                                SettingsSwitchRow(
+                                    title = "AmLogic",
+                                    subtitle = "Aktifkan prioritas dekoder hardware MediaCodec AmLogic (OMX.amlogic.* / c2.amlogic.*)",
+                                    checked = settings.amlogicCodecEnabled,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(amlogicCodecEnabled = v) } },
+                                    modifier = Modifier.testTag("settings_amlogic_switch")
+                                )
+                            }
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
+                                Text("Ukuran Buffer Siaran", style = MaterialTheme.typography.titleMedium, color = accent)
+                            }
+                            items(StreamBufferSizeMode.entries) { buf ->
+                                SettingsRadioRow(
+                                    label = buf.label,
+                                    subtitle = buf.subtitle,
+                                    selected = settings.streamBufferSizeMode == buf,
+                                    testTag = "settings_buffer_${buf.id}",
+                                    onClick = { onUpdateSettings { it.copy(streamBufferSizeMode = buf) } }
+                                )
+                            }
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
                                 Text("Mesin Dekoder Streaming", style = MaterialTheme.typography.titleMedium, color = accent)
                             }
                             items(DecoderEngine.entries) { engine ->
@@ -635,6 +726,7 @@ fun SettingsDrawerOverlay(
                         var ageInput by remember(settings.parentalMinAgeRating) {
                             mutableStateOf(settings.parentalMinAgeRating.toString())
                         }
+                        var codecTab by remember { mutableStateOf(0) } // 0 = Semua, 1 = Audio, 2 = Video
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             item {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -708,7 +800,7 @@ fun SettingsDrawerOverlay(
 
                             item {
                                 HorizontalDivider(color = DividerSubtle)
-                                Text("Status Aplikasi & Dekoder Perangkat", style = MaterialTheme.typography.titleMedium, color = accent)
+                                Text("Status Aplikasi", style = MaterialTheme.typography.titleMedium, color = accent)
                                 Spacer(Modifier.height(6.dp))
                                 Surface(
                                     color = SlateSurface.copy(alpha = 0.8f),
@@ -730,13 +822,138 @@ fun SettingsDrawerOverlay(
                                         }
                                         Text("Penyedia: ${providers.size} • TV: $tvCount • Radio: $radioCount", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                                         Text("Program EPG: $epgCount • Rekaman Media: $recordingCount", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
-                                        Text("Dekoder Default: ${settings.defaultDecoder.displayName}", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
-                                        Spacer(Modifier.height(4.dp))
-                                        Text("Codec Perangkat Terdeteksi:", style = MaterialTheme.typography.labelMedium, color = accent)
-                                        deviceCodecs.forEach { codec ->
-                                            Text(codec, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                                        Text(
+                                            "Dekoder Default: ${settings.defaultDecoder.displayName} • ${settings.decoderAccelerationMode.shortLabel}",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+
+                            item {
+                                HorizontalDivider(color = DividerSubtle)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Daftar Media Codec (Engine Playback)",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = accent,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    OutlinedButton(
+                                        onClick = onEnableAllEngineCodecs,
+                                        modifier = Modifier.testTag("codec_enable_all_btn")
+                                    ) {
+                                        Text("Aktifkan Semua (${codecCatalog.totalEngineCount})")
+                                    }
+                                }
+                                Text(
+                                    text = "${codecCatalog.enabledEngineCount}/${codecCatalog.totalEngineCount} MediaCodec aktif (${codecCatalog.audioCodecs.size} Audio & ${codecCatalog.videoCodecs.size} Video • ${codecCatalog.activeDeviceMatchesCount} tersedia di perangkat ini).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary,
+                                    modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    item {
+                                        FilterChip(
+                                            selected = codecTab == 0,
+                                            onClick = { codecTab = 0 },
+                                            label = { Text("Semua (${codecCatalog.totalEngineCount})") },
+                                            modifier = Modifier.testTag("codec_catalog_tab_all")
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = codecTab == 1,
+                                            onClick = { codecTab = 1 },
+                                            label = { Text("Audio (${codecCatalog.audioCodecs.size})") },
+                                            modifier = Modifier.testTag("codec_catalog_tab_audio")
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = codecTab == 2,
+                                            onClick = { codecTab = 2 },
+                                            label = { Text("Video (${codecCatalog.videoCodecs.size})") },
+                                            modifier = Modifier.testTag("codec_catalog_tab_video")
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (codecTab == 0 || codecTab == 1) {
+                                item {
+                                    Text(
+                                        text = "Audio MediaCodec (${codecCatalog.audioCodecs.size})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = accent,
+                                        modifier = Modifier.padding(top = 2.dp)
+                                    )
+                                }
+                                items(codecCatalog.audioCodecs, key = { "audio_${it.spec.number}_${it.spec.name}" }) { entry ->
+                                    EngineCodecCatalogRow(
+                                        item = entry,
+                                        accent = accent,
+                                        onToggle = { enabled -> onToggleEngineCodec(entry.spec.name, enabled) }
+                                    )
+                                }
+                            }
+
+                            if (codecTab == 0 || codecTab == 2) {
+                                item {
+                                    Text(
+                                        text = "Video MediaCodec (${codecCatalog.videoCodecs.size})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = accent,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                                items(codecCatalog.videoCodecs, key = { "video_${it.spec.number}_${it.spec.name}" }) { entry ->
+                                    EngineCodecCatalogRow(
+                                        item = entry,
+                                        accent = accent,
+                                        onToggle = { enabled -> onToggleEngineCodec(entry.spec.name, enabled) }
+                                    )
+                                }
+                            }
+
+                            if (codecCatalog.extraDeviceDecoders.isNotEmpty() && codecTab == 0) {
+                                item {
+                                    Surface(
+                                        color = SlateSurface.copy(alpha = 0.65f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Dekoder Tambahan Terdeteksi di Perangkat (${codecCatalog.extraDeviceDecoders.size}):",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = TextPrimary
+                                            )
+                                            codecCatalog.extraDeviceDecoders.take(15).forEach { extraName ->
+                                                Text(
+                                                    text = "• $extraName",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TextSecondary
+                                                )
+                                            }
                                         }
                                     }
+                                }
+                            } else if (codecCatalog.extraDeviceDecoders.isEmpty() && deviceCodecs.isNotEmpty() && codecTab == 0) {
+                                item {
+                                    Text(
+                                        text = "Semua dekoder perangkat sudah tercakup di daftar Engine Playback di atas.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondary
+                                    )
                                 }
                             }
                         }
@@ -1376,6 +1593,8 @@ private fun SettingsRootRow(
 private fun SettingsRadioRow(
     label: String,
     selected: Boolean,
+    subtitle: String = "",
+    testTag: String = "",
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -1392,12 +1611,18 @@ private fun SettingsRadioRow(
             .onFocusChanged { focused = it.isFocused }
             .focusable()
             .clickable(onClick = onClick)
-            .padding(vertical = 4.dp, horizontal = 4.dp),
+            .padding(vertical = 4.dp, horizontal = 4.dp)
+            .then(if (testTag.isNotBlank()) Modifier.testTag(testTag) else Modifier),
         verticalAlignment = Alignment.CenterVertically
     ) {
         RadioButton(selected = selected, onClick = onClick)
         Spacer(Modifier.width(6.dp))
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            }
+        }
     }
 }
 
@@ -1434,3 +1659,63 @@ private fun SettingsSwitchRow(
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
+
+@Composable
+private fun EngineCodecCatalogRow(
+    item: EngineCodecStatusItem,
+    accent: Color,
+    onToggle: (Boolean) -> Unit
+) {
+    val spec = item.spec
+    val typeTag = if (spec.isVideo) "Video" else "Audio"
+    val hwSwTag = if (spec.isSoftware) "SW" else "HW"
+    val enabled = item.isEnabledInSettings
+    Surface(
+        color = SlateSurface.copy(alpha = if (enabled) 0.72f else 0.35f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                !enabled -> DividerSubtle.copy(alpha = 0.4f)
+                item.isPresentOnDevice -> accent.copy(alpha = 0.45f)
+                else -> DividerSubtle
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusable()
+            .clickable { onToggle(!enabled) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${spec.number}. ${spec.name}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (enabled) TextPrimary else TextSecondary,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${spec.mimeType} • $typeTag ($hwSwTag) • ${if (item.isPresentOnDevice) "Perangkat" else "Engine"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = onToggle,
+                modifier = Modifier.testTag("codec_toggle_${spec.name}")
+            )
+        }
+    }
+}
+

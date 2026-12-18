@@ -50,6 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -240,6 +241,21 @@ fun LayarTvAppRoot(
         uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
 
+    val isStreamingActive = currentDest == AppDestination.FULLSCREEN_PLAYER ||
+        currentDest == AppDestination.MULTI_SCREEN ||
+        currentDest == AppDestination.EPG
+
+    DisposableEffect(activity, isStreamingActive) {
+        if (activity != null && isStreamingActive) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     LaunchedEffect(isTvDevice, settings.orientationMode, currentDest, selectedChannel?.isRadio) {
         val targetOrientation = when {
             isTvDevice -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -267,6 +283,9 @@ fun LayarTvAppRoot(
     val tvChannels = remember(channels) { channels.filter { !it.isRadio } }
     val radioChannels = remember(channels) { channels.filter { it.isRadio } }
     val deviceCodecs = remember { viewModel.queryDeviceCodecs() }
+    val codecCatalog = remember(settings.disabledEngineCodecs) {
+        viewModel.queryEngineCodecCatalog(settings.disabledEngineCodecs)
+    }
 
     BackHandler(
         enabled = !isInPipMode && (showSettings || showSearch || currentDest != AppDestination.HOME)
@@ -357,10 +376,16 @@ fun LayarTvAppRoot(
                                 }
                             }
                             val channelSchedulePrograms = selectedChannel?.let { viewModel.programsForChannel(it) } ?: emptyList()
+                            val fullscreenChannelList = if (selectedChannel != null) {
+                                if (selectedChannel!!.isRadio) radioChannels else tvChannels
+                            } else {
+                                tvChannels
+                            }
+                            val externalPlayers = remember(currentDest) { viewModel.queryInstalledExternalPlayers() }
                             FullscreenPlayerScreen(
                                 channel = selectedChannel,
                                 playingRecording = playingRecording,
-                                allChannels = channels,
+                                allChannels = fullscreenChannelList,
                                 playerInstance = viewModel.mainPlayer,
                                 settings = settings,
                                 aspectRatioMode = aspectRatio,
@@ -370,6 +395,7 @@ fun LayarTvAppRoot(
                                 nextProgram = nextProg,
                                 upcomingPrograms = upcomingList,
                                 channelPrograms = channelSchedulePrograms,
+                                externalPlayers = externalPlayers,
                                 showChannelSchedule = showChannelScheduleOverlay,
                                 isInPipMode = isInPipMode,
                                 onEnterPip = onRequestPip,
@@ -377,9 +403,16 @@ fun LayarTvAppRoot(
                                 onSelectChannel = { ch -> viewModel.requestChannelPlayback(ch, goFullscreen = true) },
                                 onSelectAspectRatio = viewModel::setAspectRatio,
                                 onSwitchDecoder = viewModel::switchDecoder,
+                                onSelectAccelerationMode = viewModel::setDecoderAccelerationMode,
+                                onToggleUseDeviceHardware = viewModel::setUseDeviceBuiltInHardware,
+                                onSelectHardwareQualityMode = viewModel::setHardwareCodecQualityMode,
+                                onToggleAmlogicCodec = viewModel::setAmlogicCodecEnabled,
+                                onSelectStreamBufferSize = viewModel::setStreamBufferSizeMode,
+                                onSelectDeinterlaceMode = viewModel::setDeinterlaceMode,
+                                onToggleDebugOverlay = viewModel::setShowDebugOverlay,
                                 onSelectAudioChannelMode = viewModel::setAudioChannelMode,
                                 onToggleRecord = viewModel::toggleRecordCurrent,
-                                onOpenExternalPlayer = viewModel::openExternalPlayer,
+                                onOpenExternalPlayer = { pkg, label -> viewModel.openExternalPlayer(pkg, label) },
                                 onOpenChannelSchedule = { viewModel.openChannelScheduleFromPlayer() },
                                 onCloseChannelSchedule = { viewModel.closeChannelScheduleFromPlayer() },
                                 onOpenSettings = {
@@ -557,6 +590,7 @@ fun LayarTvAppRoot(
                             isImporting = isImporting,
                             blindSearchState = blindSearchState,
                             deviceCodecs = deviceCodecs,
+                            codecCatalog = codecCatalog,
                             onClose = { viewModel.setSettingsDrawerOpen(false) },
                             onUpdateSettings = viewModel::updateSettings,
                             onAddM3uUrl = viewModel::addM3uUrl,
@@ -572,7 +606,9 @@ fun LayarTvAppRoot(
                             onClearEpg = viewModel::clearEpgCache,
                             onPickInternalRecordingTree = viewModel::setInternalRecordingFolder,
                             onPickExternalRecordingTree = viewModel::setExternalRecordingFolder,
-                            onScanRecordingFolders = { viewModel.scanRecordingFolders(silent = false) }
+                            onScanRecordingFolders = { viewModel.scanRecordingFolders(silent = false) },
+                            onToggleEngineCodec = viewModel::setEngineCodecEnabled,
+                            onEnableAllEngineCodecs = viewModel::enableAllEngineCodecs
                         )
                     }
 

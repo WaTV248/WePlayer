@@ -1,13 +1,15 @@
 package com.example.player
 
-import android.net.Uri
 import androidx.media3.common.MimeTypes
 import com.example.data.model.Channel
+import com.example.data.parser.M3uParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 data class ResolvedStream(
     val resolvedUrl: String,
@@ -230,11 +232,8 @@ object StreamResolver {
     fun buildHeaders(channel: Channel, sanitizedUrl: String = channel.streamUrl): Map<String, String> {
         val rawMap = LinkedHashMap<String, String>()
         if (channel.extraHeadersJson.isNotBlank()) {
-            runCatching {
-                val obj = JSONObject(channel.extraHeadersJson)
-                obj.keys().forEach { key ->
-                    putCanonicalHeader(rawMap, key, obj.optString(key))
-                }
+            M3uParser.parseFlatJsonHeaders(channel.extraHeadersJson).forEach { (key, value) ->
+                putCanonicalHeader(rawMap, key, value)
             }
         }
         if (channel.userAgent.isNotBlank()) putCanonicalHeader(rawMap, "User-Agent", channel.userAgent)
@@ -258,9 +257,9 @@ object StreamResolver {
         val ref = rawMap["Referer"]
         if (!ref.isNullOrBlank() && !rawMap.containsKey("Origin")) {
             runCatching {
-                val parsed = Uri.parse(ref)
-                if (!parsed.scheme.isNullOrBlank() && !parsed.encodedAuthority.isNullOrBlank()) {
-                    rawMap["Origin"] = "${parsed.scheme}://${parsed.encodedAuthority}"
+                val parsed = URI.create(ref)
+                if (!parsed.scheme.isNullOrBlank() && !parsed.rawAuthority.isNullOrBlank()) {
+                    rawMap["Origin"] = "${parsed.scheme}://${parsed.rawAuthority}"
                 }
             }
         }
@@ -274,7 +273,7 @@ object StreamResolver {
         val canonicalKey = when (cleanKey.lowercase()) {
             "user-agent", "http-user-agent" -> "User-Agent"
             "referer", "referrer", "http-referrer", "http-referer" -> "Referer"
-            "origin" -> "Origin"
+            "origin", "http-origin" -> "Origin"
             "cookie" -> "Cookie"
             "authorization" -> "Authorization"
             "accept" -> "Accept"
@@ -298,7 +297,7 @@ object StreamResolver {
         }
         if (cleaned.contains("%")) {
             runCatching {
-                val decoded = Uri.decode(cleaned)
+                val decoded = URLDecoder.decode(cleaned.replace("+", "%2B"), StandardCharsets.UTF_8.name())
                 if (decoded.isNotBlank() && !decoded.contains('\r') && !decoded.contains('\n')) {
                     cleaned = decoded
                 }

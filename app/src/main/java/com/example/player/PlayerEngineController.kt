@@ -1,13 +1,18 @@
 package com.example.player
 
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -16,9 +21,11 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
@@ -39,25 +46,38 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+import androidx.media3.extractor.ts.TsExtractor
+import com.example.data.model.AspectRatioMode
 import com.example.data.model.AudioChannelMode
 import com.example.data.model.AudioTrackInfo
 import com.example.data.model.Channel
+import com.example.data.model.DecoderAccelerationMode
 import com.example.data.model.DecoderEngine
+import com.example.data.model.DeinterlaceMode
+import com.example.data.model.HardwareCodecQualityMode
+import com.example.data.model.StreamBufferSizeMode
 import com.example.data.model.StreamTechInfo
 import com.example.data.model.SubtitleTrackInfo
 import com.example.data.model.VideoTrackInfo
+import org.videolan.libvlc.util.VLCVideoLayout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel as CoroutineChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,6 +88,20 @@ import okhttp3.CookieJar
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class StreamPlaybackStatus(val label: String) {
+    IDLE("Siap"),
+    LOADING("Memuat"),
+    LIVE("LIVE"),
+    BUFFERING("Buffering"),
+    RECONNECTING("Menghubungkan ulang..."),
+    FAILED("Gagal memutar")
+}
 
 @OptIn(UnstableApi::class)
 class ManagedPlayerInstance(
@@ -108,17 +142,51 @@ class ManagedPlayerInstance(
     private val _usingLegacyMediaPlayer = MutableStateFlow(false)
     val usingLegacyMediaPlayer: StateFlow<Boolean> = _usingLegacyMediaPlayer.asStateFlow()
 
+    private val _usingLibVlc = MutableStateFlow(false)
+    val usingLibVlc: StateFlow<Boolean> = _usingLibVlc.asStateFlow()
+
     private val _teletextState = MutableStateFlow(TeletextSessionState())
     val teletextState: StateFlow<TeletextSessionState> = _teletextState.asStateFlow()
 
+    private val _playbackStatus = MutableStateFlow(StreamPlaybackStatus.IDLE)
+    val playbackStatus: StateFlow<StreamPlaybackStatus> = _playbackStatus.asStateFlow()
+
+    private val _reconnectAttempt = MutableStateFlow(0)
+    val reconnectAttempt: StateFlow<Int> = _reconnectAttempt.asStateFlow()
+
+    private val _statusDetail = MutableStateFlow("")
+    val statusDetail: StateFlow<String> = _statusDetail.asStateFlow()
+
     private var androidMediaPlayer: MediaPlayer? = null
     private var legacySurface: Surface? = null
+    private var libVlcAdapter: LibVlcPlayerAdapter? = null
+    private var pendingLibVlcLayout: VLCVideoLayout? = null
+    private var currentAspectRatioMode: AspectRatioMode = AspectRatioMode.FIT
     private var activeDecoder: DecoderEngine = DecoderEngine.EXOPLAYER
+    private var currentAccelerationMode: DecoderAccelerationMode = DecoderAccelerationMode.AUTO
+    private var currentQualityMode: HardwareCodecQualityMode = HardwareCodecQualityMode.AUTO
+    private var currentAmlogicEnabled: Boolean = false
+    private var currentUseDeviceBuiltInHardware: Boolean = true
+    private var currentDisabledEngineCodecs: Set<String> = emptySet()
+    private var currentBufferSizeMode: StreamBufferSizeMode = StreamBufferSizeMode.DEFAULT
+    private var currentDeinterlaceMode: DeinterlaceMode = DeinterlaceMode.AUTO
+    private var activeVideoDecoderName: String = "-"
+    private var activeVideoDecoderIsHardware: Boolean? = null
+    private var currentActiveUserAgent: String = StreamResolver.DEFAULT_BROWSER_UA
+    private var currentActiveOrigin: String = ""
+    private var currentActiveReferer: String = ""
     private var currentChannel: Channel? = null
+    private var currentAudioMode: AudioChannelMode = AudioChannelMode.STEREO
+    private var currentPreferAudioDescription: Boolean = false
+    private var isLocalRecordingSession: Boolean = false
     private var lastResolvedStream: ResolvedStream? = null
     private var telemetryJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var reconnectJob: Job? = null
     private var loadJob: Job? = null
     private var teletextSnifferJob: Job? = null
+    private var teletextChunkChannel: CoroutineChannel<ByteArray>? = null
+    private var teletextAutoSelectedTrack: Boolean = false
     private var tsProbeJob: Job? = null
     private var ebuTeletextParser = EbuTeletextParser()
     private var parsedTsMeta: ParsedTsElementaryMetadata? = null
@@ -126,12 +194,38 @@ class ManagedPlayerInstance(
     private val tsMetaCaptureBuffer = ByteArrayOutputStream()
     private var tsMetaParsedOnce = false
     private val teletextParseLock = Any()
+    private val liveCueLock = Any()
     private var activeTrackGroups: List<Tracks.Group> = emptyList()
     private val liveCueLines = mutableListOf<String>()
-    private var measuredBitrateBps: Int = 0
+    private val liveByteCounter = AtomicLong(0L)
+    private var measuredRenderedFps: Float = 0f
+    private var lockedNominalFps: Float = 0f
     private var lastTrackVideoBitrateBps: Int = 0
     private var lastTrackAudioBitrateBps: Int = 0
     private var activeBandwidthMeter: DefaultBandwidthMeter? = null
+    private var activeAutoReconnectCount: Int = 0
+    private val quarantinedHwDecoders = ConcurrentHashMap.newKeySet<String>()
+    private var activeSessionAccelerationOverride: DecoderAccelerationMode? = null
+    private var activeDecoderFallbackReason: String = ""
+    private var hwRetryCountForChannel: Int = 0
+    private var disableAsyncQueueingForChannel: Boolean = false
+    private var disableFrameRateChangeForChannel: Boolean = false
+    @Volatile
+    private var lastDiscontinuityAtMs: Long = 0L
+    private val consecutiveDropBursts = AtomicInteger(0)
+
+    private val supports4kUhd: Boolean by lazy {
+        runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                if (info.isEncoder) return@any false
+                info.supportedTypes.any { type ->
+                    if (!type.startsWith("video/", ignoreCase = true)) return@any false
+                    val vc = info.getCapabilitiesForType(type)?.videoCapabilities ?: return@any false
+                    vc.isSizeSupported(3840, 2160) || vc.isSizeSupported(2160, 3840)
+                }
+            }
+        }.getOrDefault(false)
+    }
 
     private var mediaSessionEnabled: Boolean = allowMediaSession
     private var mediaSession: MediaSession? = null
@@ -153,7 +247,7 @@ class ManagedPlayerInstance(
         mediaSessionEnabled = enabled && allowMediaSession
         if (!mediaSessionEnabled) {
             releaseMediaSession()
-        } else if (currentChannel != null && (_exoPlayer.value != null || androidMediaPlayer != null)) {
+        } else if (currentChannel != null && (_exoPlayer.value != null || androidMediaPlayer != null || _usingLibVlc.value)) {
             syncMediaSession()
         }
     }
@@ -163,10 +257,86 @@ class ManagedPlayerInstance(
         _techInfo.value = _techInfo.value.copy(audioChannelMode = mode)
     }
 
+    fun updateVideoProcessingSettings(
+        accelerationMode: DecoderAccelerationMode,
+        deinterlaceMode: DeinterlaceMode,
+        qualityMode: HardwareCodecQualityMode = currentQualityMode,
+        amlogicEnabled: Boolean = currentAmlogicEnabled,
+        bufferSizeMode: StreamBufferSizeMode = currentBufferSizeMode,
+        useDeviceBuiltInHardware: Boolean = currentUseDeviceBuiltInHardware,
+        disabledEngineCodecs: Set<String> = currentDisabledEngineCodecs,
+        reloadIfActive: Boolean = false
+    ) {
+        val accelChanged = currentAccelerationMode != accelerationMode
+        val qualityChanged = currentQualityMode != qualityMode
+        val amlogicChanged = currentAmlogicEnabled != amlogicEnabled
+        val bufferChanged = currentBufferSizeMode != bufferSizeMode
+        val deintChanged = currentDeinterlaceMode != deinterlaceMode
+        val hwChanged = currentUseDeviceBuiltInHardware != useDeviceBuiltInHardware
+        val disabledCodecsChanged = currentDisabledEngineCodecs != disabledEngineCodecs
+
+        currentAccelerationMode = accelerationMode
+        currentDeinterlaceMode = deinterlaceMode
+        currentQualityMode = qualityMode
+        currentAmlogicEnabled = amlogicEnabled
+        currentBufferSizeMode = bufferSizeMode
+        currentUseDeviceBuiltInHardware = useDeviceBuiltInHardware
+        currentDisabledEngineCodecs = disabledEngineCodecs
+
+        _exoPlayer.value?.let { player ->
+            applyDeinterlaceVideoParams(player, deinterlaceMode)
+        }
+        _techInfo.value = _techInfo.value.copy(
+            accelerationMode = accelerationMode,
+            hardwareQualityMode = qualityMode,
+            amlogicCodecEnabled = amlogicEnabled,
+            useDeviceBuiltInHardware = useDeviceBuiltInHardware,
+            streamBufferSizeMode = bufferSizeMode,
+            deinterlaceMode = deinterlaceMode
+        )
+
+        if (reloadIfActive &&
+            (accelChanged || qualityChanged || amlogicChanged || bufferChanged || hwChanged || disabledCodecsChanged) &&
+            currentChannel != null &&
+            !isLocalRecordingSession
+        ) {
+            reconnectCurrentChannel()
+        } else if (reloadIfActive && deintChanged && currentChannel != null) {
+            if (_usingLibVlc.value) {
+                reconnectCurrentChannel()
+            } else {
+                _exoPlayer.value?.let { player ->
+                    updateTracksAndTech(player, _techInfo.value.drmScheme)
+                }
+            }
+        }
+    }
+
+    private fun applyDeinterlaceVideoParams(player: ExoPlayer, mode: DeinterlaceMode) {
+        /*
+         * Catatan Teknis Media3 (androidx.media3:media3-exoplayer:1.11.1):
+         * Nonaktifkan pergantian refresh rate agresif pada mode AUTO/OFF atau saat fallback aktif
+         * agar tidak memicu Surface.setFrameRate() freeze pada perangkat Android/TV Box tertentu.
+         */
+        runCatching {
+            player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+            player.videoChangeFrameRateStrategy = if (
+                mode == DeinterlaceMode.ON &&
+                !disableFrameRateChangeForChannel &&
+                currentQualityMode != HardwareCodecQualityMode.COMPATIBILITY
+            ) {
+                C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+            } else {
+                C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+            }
+        }
+    }
+
     fun setMuted(muted: Boolean) {
         val vol = if (muted) 0f else 1f
         _exoPlayer.value?.volume = vol
         runCatching { androidMediaPlayer?.setVolume(vol, vol) }
+        libVlcAdapter?.setMuted(muted)
     }
 
     fun attachLegacySurface(surface: Surface?) {
@@ -174,6 +344,17 @@ class ManagedPlayerInstance(
         runCatching {
             androidMediaPlayer?.setSurface(surface)
         }
+    }
+
+    fun attachLibVlcLayout(layout: VLCVideoLayout?, aspectRatio: AspectRatioMode) {
+        pendingLibVlcLayout = layout
+        currentAspectRatioMode = aspectRatio
+        libVlcAdapter?.attachLayout(layout, aspectRatio)
+    }
+
+    fun updateAspectRatio(aspectRatio: AspectRatioMode) {
+        currentAspectRatioMode = aspectRatio
+        libVlcAdapter?.applyAspectRatio(aspectRatio)
     }
 
     fun playLocalRecording(uriOrPath: String, title: String, isExternalSaf: Boolean, decoder: DecoderEngine) {
@@ -192,21 +373,37 @@ class ManagedPlayerInstance(
             isRadio = false
         )
         loadJob?.cancel()
+        watchdogJob?.cancel()
+        reconnectJob?.cancel()
         currentChannel = fakeChannel
+        activeDecoder = if (decoder == DecoderEngine.MEDIA_PLAYER || decoder == DecoderEngine.MEDIA_PLAYER_PLUS) {
+            DecoderEngine.EXOPLAYER
+        } else decoder
+        currentPreferAudioDescription = false
+        isLocalRecordingSession = true
+        activeAutoReconnectCount = 0
+        resetChannelFallbackState(clearQuarantine = false)
+        _reconnectAttempt.value = 0
+        _playbackStatus.value = StreamPlaybackStatus.LOADING
+        _statusDetail.value = "Memuat rekaman lokal..."
+        _errorMessage.value = null
         resetSessionParsers()
         syncMediaSession(PlaybackState.STATE_BUFFERING)
-        loadJob?.cancel()
         loadJob = scope.launch {
             val uri = if (isExternalSaf) Uri.parse(uriOrPath) else Uri.fromFile(java.io.File(uriOrPath))
             val s = uri.toString()
-            prepareExoPlayer(
-                channel = fakeChannel,
-                resolved = ResolvedStream(s, s, null, "Rekaman Lokal", emptyMap()),
-                decoder = if (decoder == DecoderEngine.MEDIA_PLAYER || decoder == DecoderEngine.MEDIA_PLAYER_PLUS) {
-                    DecoderEngine.EXOPLAYER
-                } else decoder,
-                preferAudioDescription = false
-            )
+            val resolved = ResolvedStream(s, s, null, "Rekaman Lokal", emptyMap())
+            if (activeDecoder == DecoderEngine.LIBVLC) {
+                prepareLibVlcPlayer(fakeChannel, resolved, isLiveStream = false)
+            } else {
+                prepareExoPlayer(
+                    channel = fakeChannel,
+                    resolved = resolved,
+                    decoder = activeDecoder,
+                    preferAudioDescription = false,
+                    isLiveStream = false
+                )
+            }
         }
     }
 
@@ -216,17 +413,30 @@ class ManagedPlayerInstance(
         audioMode: AudioChannelMode,
         preferAudioDescription: Boolean
     ) {
+        loadJob?.cancel()
+        watchdogJob?.cancel()
+        reconnectJob?.cancel()
+        teletextSnifferJob?.cancel()
+        teletextChunkChannel?.close()
+        teletextChunkChannel = null
+        tsProbeJob?.cancel()
+
         currentChannel = channel
         activeDecoder = decoder
+        currentAudioMode = audioMode
+        currentPreferAudioDescription = preferAudioDescription
+        isLocalRecordingSession = false
+        activeAutoReconnectCount = 0
+        resetChannelFallbackState(clearQuarantine = false)
+        _reconnectAttempt.value = 0
         audioProcessor.mode = audioMode
         _errorMessage.value = null
         _isBuffering.value = true
+        _playbackStatus.value = StreamPlaybackStatus.LOADING
+        _statusDetail.value = "Menghubungkan ke ${channel.name}..."
         resetSessionParsers()
         syncMediaSession(PlaybackState.STATE_BUFFERING)
 
-        loadJob?.cancel()
-        teletextSnifferJob?.cancel()
-        tsProbeJob?.cancel()
         _teletextState.value = _teletextState.value.copy(
             currentPage = 100,
             digitBuffer = "",
@@ -237,21 +447,97 @@ class ManagedPlayerInstance(
             hasLiveCuesSignal = false,
             signalStatusText = "Menunggu sinyal Teletext bawaan streaming..."
         )
+        startChannelLoad(channel, decoder, audioMode, preferAudioDescription)
+    }
+
+    fun reconnectCurrentChannel() {
+        val ch = currentChannel ?: return
+        if (isLocalRecordingSession) return
+        reconnectJob?.cancel()
+        watchdogJob?.cancel()
+        loadJob?.cancel()
+        activeAutoReconnectCount = 0
+        resetChannelFallbackState(clearQuarantine = true)
+        _reconnectAttempt.value = 0
+        _errorMessage.value = null
+        _isBuffering.value = true
+        _playbackStatus.value = StreamPlaybackStatus.LOADING
+        _statusDetail.value = "Memuat ulang ${ch.name}..."
+        resetSessionParsers()
+        startChannelLoad(ch, activeDecoder, currentAudioMode, currentPreferAudioDescription)
+    }
+
+    private fun resetChannelFallbackState(clearQuarantine: Boolean) {
+        if (clearQuarantine) {
+            quarantinedHwDecoders.clear()
+        }
+        activeSessionAccelerationOverride = null
+        activeDecoderFallbackReason = ""
+        hwRetryCountForChannel = 0
+        disableAsyncQueueingForChannel = false
+        disableFrameRateChangeForChannel = false
+        lastDiscontinuityAtMs = 0L
+        consecutiveDropBursts.set(0)
+    }
+
+    private fun startChannelLoad(
+        channel: Channel,
+        decoder: DecoderEngine,
+        audioMode: AudioChannelMode,
+        preferAudioDescription: Boolean
+    ) {
+        loadJob?.cancel()
         loadJob = scope.launch {
             val resolved = StreamResolver.resolve(channel, okHttpClient)
             lastResolvedStream = resolved
+            val initialUa = resolved.headers.entries
+                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                ?.value
+                ?: StreamResolver.DEFAULT_BROWSER_UA
+            val initialOrigin = resolved.headers.entries
+                .firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+                ?.value
+                .orEmpty()
+            val initialReferer = resolved.headers.entries
+                .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+                ?.value
+                .orEmpty()
+            currentActiveUserAgent = initialUa
+            currentActiveOrigin = initialOrigin
+            currentActiveReferer = initialReferer
             _techInfo.value = StreamTechInfo(
                 activeDecoder = decoder,
+                accelerationMode = currentAccelerationMode,
+                hardwareQualityMode = currentQualityMode,
+                amlogicCodecEnabled = currentAmlogicEnabled,
+                useDeviceBuiltInHardware = currentUseDeviceBuiltInHardware,
+                streamBufferSizeMode = currentBufferSizeMode,
+                deinterlaceMode = currentDeinterlaceMode,
+                activeUserAgent = initialUa,
+                activeOrigin = initialOrigin,
+                activeReferer = initialReferer,
                 protocol = resolved.protocolLabel,
                 containerOrMime = resolved.mimeType ?: "Auto",
                 audioChannelMode = audioMode,
                 resolvedUrl = resolved.resolvedUrl
             )
 
-            if (decoder == DecoderEngine.MEDIA_PLAYER || decoder == DecoderEngine.MEDIA_PLAYER_PLUS) {
-                prepareLegacyMediaPlayer(resolved, decoder)
-            } else {
-                prepareExoPlayer(channel, resolved, decoder, preferAudioDescription)
+            when (decoder) {
+                DecoderEngine.MEDIA_PLAYER, DecoderEngine.MEDIA_PLAYER_PLUS -> {
+                    prepareLegacyMediaPlayer(resolved, decoder)
+                }
+                DecoderEngine.LIBVLC -> {
+                    prepareLibVlcPlayer(channel, resolved, isLiveStream = !isLocalRecordingSession)
+                }
+                else -> {
+                    prepareExoPlayer(
+                        channel = channel,
+                        resolved = resolved,
+                        decoder = decoder,
+                        preferAudioDescription = preferAudioDescription,
+                        isLiveStream = !isLocalRecordingSession
+                    )
+                }
             }
             if (_teletextState.value.isOpen) {
                 startTeletextReader()
@@ -261,6 +547,14 @@ class ManagedPlayerInstance(
 
     private fun resetSessionParsers() {
         parsedTsMeta = null
+        activeVideoDecoderName = "-"
+        activeVideoDecoderIsHardware = null
+        teletextAutoSelectedTrack = false
+        liveByteCounter.set(0L)
+        measuredRenderedFps = 0f
+        lockedNominalFps = 0f
+        lastTrackVideoBitrateBps = 0
+        lastTrackAudioBitrateBps = 0
         synchronized(tsMetaLock) {
             tsMetaCaptureBuffer.reset()
             tsMetaParsedOnce = false
@@ -268,19 +562,153 @@ class ManagedPlayerInstance(
         synchronized(teletextParseLock) {
             ebuTeletextParser = EbuTeletextParser()
         }
-        liveCueLines.clear()
+        synchronized(liveCueLock) {
+            liveCueLines.clear()
+        }
+    }
+
+    private fun prepareLibVlcPlayer(
+        channel: Channel,
+        resolved: ResolvedStream,
+        isLiveStream: Boolean
+    ) {
+        releaseExoOnly()
+        releaseLegacyOnly()
+        releaseLibVlcOnly()
+        _usingLegacyMediaPlayer.value = false
+        _usingLibVlc.value = true
+
+        val adapter = LibVlcPlayerAdapter(
+            context = context,
+            onBufferingChanged = { buffering, pct ->
+                _isBuffering.value = buffering
+                if (buffering) {
+                    if (_playbackStatus.value != StreamPlaybackStatus.RECONNECTING) {
+                        _playbackStatus.value = StreamPlaybackStatus.BUFFERING
+                        _statusDetail.value = if (pct != null) "LibVLC Buffering ($pct%)..." else "LibVLC Buffering..."
+                    }
+                    syncMediaSession(PlaybackState.STATE_BUFFERING)
+                } else {
+                    _errorMessage.value = null
+                    _playbackStatus.value = StreamPlaybackStatus.LIVE
+                    _statusDetail.value = "Live (LibVLC)"
+                    syncMediaSession(PlaybackState.STATE_PLAYING)
+                }
+            },
+            onPlayingChanged = { playing ->
+                _isPlaying.value = playing
+                if (playing) {
+                    _playbackStatus.value = StreamPlaybackStatus.LIVE
+                    _statusDetail.value = "Live (LibVLC)"
+                    syncMediaSession(PlaybackState.STATE_PLAYING)
+                } else {
+                    syncMediaSession(PlaybackState.STATE_PAUSED)
+                }
+            },
+            onTelemetryUpdated = { snap ->
+                _videoTracks.value = snap.videoTracks
+                _audioTracks.value = snap.audioTracks
+                _subtitleTracks.value = snap.subtitleTracks
+                if (snap.frameRate > 0f && lockedNominalFps <= 0f) {
+                    lockedNominalFps = snapBroadcastFps(snap.frameRate)
+                }
+                val finalFps = if (lockedNominalFps > 0f) lockedNominalFps else snap.frameRate
+                activeVideoDecoderName = if (snap.isHardwareAccelerated) "LibVLC MediaCodec HW" else "LibVLC FFmpeg SW"
+                activeVideoDecoderIsHardware = snap.isHardwareAccelerated
+                _techInfo.value = _techInfo.value.copy(
+                    activeDecoder = DecoderEngine.LIBVLC,
+                    accelerationMode = currentAccelerationMode,
+                    hardwareQualityMode = currentQualityMode,
+                    amlogicCodecEnabled = currentAmlogicEnabled,
+                    useDeviceBuiltInHardware = currentUseDeviceBuiltInHardware,
+                    streamBufferSizeMode = currentBufferSizeMode,
+                    deinterlaceMode = currentDeinterlaceMode,
+                    videoDecoderName = activeVideoDecoderName,
+                    isHardwareVideoDecoder = snap.isHardwareAccelerated,
+                    activeUserAgent = currentActiveUserAgent,
+                    activeOrigin = currentActiveOrigin,
+                    activeReferer = currentActiveReferer,
+                    videoCodec = snap.videoCodec,
+                    width = snap.width,
+                    height = snap.height,
+                    frameRate = finalFps,
+                    videoBitrateBps = snap.videoBitrateBps,
+                    audioCodec = snap.audioCodec,
+                    audioBitrateBps = snap.audioBitrateBps,
+                    audioSampleRate = snap.audioSampleRate,
+                    audioChannels = snap.audioChannels,
+                    hasTeletext = snap.subtitleTracks.any { it.isTeletext },
+                    subtitleStandards = snap.subtitleTracks.map { it.standardTag }.distinct(),
+                    measuredStreamBitrateBps = 0
+                )
+            },
+            onError = { msg ->
+                if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                    scheduleAutoReconnect(msg)
+                } else {
+                    _isBuffering.value = false
+                    _playbackStatus.value = StreamPlaybackStatus.FAILED
+                    _statusDetail.value = msg
+                    _errorMessage.value = "$msg — coba ganti mesin dekoder atau muat ulang"
+                    syncMediaSession(PlaybackState.STATE_ERROR)
+                }
+            },
+            onEndReached = {
+                if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                    scheduleAutoReconnect("Aliran LibVLC terputus, menyambungkan ulang...")
+                } else {
+                    syncMediaSession(PlaybackState.STATE_STOPPED)
+                }
+            }
+        )
+        libVlcAdapter = adapter
+        pendingLibVlcLayout?.let { layout ->
+            adapter.attachLayout(layout, currentAspectRatioMode)
+        }
+        runCatching {
+            adapter.start(
+                url = resolved.resolvedUrl,
+                headers = resolved.headers,
+                accelMode = currentAccelerationMode,
+                deinterlaceMode = currentDeinterlaceMode,
+                bufferMode = currentBufferSizeMode,
+                useDeviceBuiltInHardware = currentUseDeviceBuiltInHardware,
+                aspectRatio = currentAspectRatioMode,
+                isLiveStream = isLiveStream
+            )
+        }.onFailure { e ->
+            _isBuffering.value = false
+            _playbackStatus.value = StreamPlaybackStatus.FAILED
+            _errorMessage.value = e.message ?: "Gagal memulai LibVLC"
+        }
+
+        if (isLiveStream) {
+            telemetryJob?.cancel()
+            telemetryJob = scope.launch {
+                while (isActive && _usingLibVlc.value && currentChannel?.id == channel.id) {
+                    delay(1500L)
+                    libVlcAdapter?.pollTelemetry()
+                }
+            }
+        }
     }
 
     private fun prepareLegacyMediaPlayer(resolved: ResolvedStream, decoder: DecoderEngine) {
         releaseExoOnly()
+        releaseLibVlcOnly()
         releaseLegacyOnly()
+        _usingLibVlc.value = false
         _usingLegacyMediaPlayer.value = true
 
         try {
             val mp = MediaPlayer().apply {
                 setOnPreparedListener {
+                    activeAutoReconnectCount = 0
+                    _reconnectAttempt.value = 0
                     _isBuffering.value = false
                     _isPlaying.value = true
+                    _playbackStatus.value = StreamPlaybackStatus.LIVE
+                    _statusDetail.value = "Live"
                     start()
                     syncMediaSession(PlaybackState.STATE_PLAYING)
                     _techInfo.value = _techInfo.value.copy(
@@ -292,6 +720,8 @@ class ManagedPlayerInstance(
                 setOnErrorListener { _, what, extra ->
                     _isBuffering.value = false
                     syncMediaSession(PlaybackState.STATE_ERROR)
+                    _playbackStatus.value = StreamPlaybackStatus.FAILED
+                    _statusDetail.value = "MediaPlayer error ($what/$extra)"
                     _errorMessage.value = "MediaPlayer error ($what/$extra) — coba ganti codec ke ExoPlayer"
                     true
                 }
@@ -304,6 +734,7 @@ class ManagedPlayerInstance(
         } catch (e: Exception) {
             _isBuffering.value = false
             syncMediaSession(PlaybackState.STATE_ERROR)
+            _playbackStatus.value = StreamPlaybackStatus.FAILED
             _errorMessage.value = e.message ?: "Gagal membuka stream di MediaPlayer"
         }
     }
@@ -315,11 +746,27 @@ class ManagedPlayerInstance(
         preferAudioDescription: Boolean,
         retryAttempt: Int = 0,
         containerFallbackAttempt: Int = 0,
-        forceNoCookies: Boolean = false
+        forceNoCookies: Boolean = false,
+        isLiveStream: Boolean = true,
+        sessionAccelerationOverride: DecoderAccelerationMode? = activeSessionAccelerationOverride
     ) {
         releaseLegacyOnly()
-        releaseExoOnly()
+        releaseLibVlcOnly()
+        watchdogJob?.cancel()
+        telemetryJob?.cancel()
         _usingLegacyMediaPlayer.value = false
+        _usingLibVlc.value = false
+
+        val effectiveAccel = sessionAccelerationOverride ?: when {
+            decoder == DecoderEngine.FFMPEG -> DecoderAccelerationMode.SOFTWARE
+            decoder == DecoderEngine.MEDIACODEC || decoder == DecoderEngine.OPENMAX -> DecoderAccelerationMode.HARDWARE
+            currentUseDeviceBuiltInHardware && currentAccelerationMode == DecoderAccelerationMode.AUTO ->
+                DecoderAccelerationMode.HARDWARE
+            else -> currentAccelerationMode
+        }
+        if (sessionAccelerationOverride != null) {
+            activeSessionAccelerationOverride = sessionAccelerationOverride
+        }
 
         val drmConfig = ClearKeyDrmHelper.parseChannelDrm(channel)
         val localClearKeyManager = ClearKeyDrmHelper.buildLocalClearKeyManager(drmConfig)
@@ -333,6 +780,7 @@ class ManagedPlayerInstance(
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value
             ?: StreamResolver.DEFAULT_BROWSER_UA
+        currentActiveUserAgent = ua
         val extraProperties = resolved.headers
             .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
 
@@ -342,6 +790,22 @@ class ManagedPlayerInstance(
             }
             setUserAgent(ua)
         }
+
+        val effectiveQuality = currentQualityMode
+        val effectiveAmlogic = currentAmlogicEnabled
+        val effectiveBuffer = currentBufferSizeMode
+        val effectiveUseBuiltInHw = currentUseDeviceBuiltInHardware && effectiveAccel != DecoderAccelerationMode.SOFTWARE
+        val useAsyncMediaCodecQueueing =
+            Build.VERSION.SDK_INT >= 31 &&
+                effectiveAccel == DecoderAccelerationMode.HARDWARE_PLUS &&
+                !disableAsyncQueueingForChannel
+
+        Log.d(
+            TAG,
+            "prepareExoPlayer ch=${channel.name} accel=$effectiveAccel asyncQueue=$useAsyncMediaCodecQueueing " +
+                "buffer=${effectiveBuffer.name}(${effectiveBuffer.minBufferMs}/${effectiveBuffer.maxBufferMs}) " +
+                "quarantined=$quarantinedHwDecoders"
+        )
 
         val audioCapabilities = AudioCapabilities.getCapabilities(context, AudioAttributes.DEFAULT, null)
         val renderersFactory = object : DefaultRenderersFactory(context) {
@@ -383,21 +847,30 @@ class ManagedPlayerInstance(
             }
         }.apply {
             setEnableDecoderFallback(true)
-            when (decoder) {
-                DecoderEngine.FFMPEG -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
-                DecoderEngine.MEDIACODEC -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
-                DecoderEngine.OPENMAX -> {
-                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-                    setMediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
-                        val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecure, requiresTunneling)
-                        val omx = all.filter { it.name.contains("OMX", ignoreCase = true) }
-                        if (omx.isNotEmpty()) omx + all.filterNot { it in omx } else all
-                    }
-                }
-                else -> {
-                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-                }
+            setAllowedVideoJoiningTimeMs(if (effectiveAmlogic) 6_000L else 5_000L)
+            if (useAsyncMediaCodecQueueing) {
+                forceEnableMediaCodecAsynchronousQueueing()
+            } else if (Build.VERSION.SDK_INT >= 23) {
+                forceDisableMediaCodecAsynchronousQueueing()
             }
+            when {
+                effectiveAccel == DecoderAccelerationMode.SOFTWARE ->
+                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+                else ->
+                    // MediaCodec HW tetap dijalankan pertama; extension renderer aktif sebagai cadangan aman
+                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            }
+            setMediaCodecSelector(
+                buildMediaCodecSelector(
+                    decoder = decoder,
+                    accelMode = effectiveAccel,
+                    qualityMode = effectiveQuality,
+                    amlogicEnabled = effectiveAmlogic,
+                    disabledCodecNames = currentDisabledEngineCodecs,
+                    quarantinedCodecNames = quarantinedHwDecoders,
+                    preferBuiltInHardware = effectiveUseBuiltInHw
+                )
+            )
         }
 
         val trackSelector = DefaultTrackSelector(context).apply {
@@ -406,6 +879,46 @@ class ManagedPlayerInstance(
                 .setAllowAudioMixedMimeTypeAdaptiveness(true)
                 .setAllowAudioMixedSampleRateAdaptiveness(true)
                 .setAllowAudioMixedChannelCountAdaptiveness(true)
+                .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
+                .setTunnelingEnabled(false)
+            when (effectiveQuality) {
+                HardwareCodecQualityMode.COMPATIBILITY -> {
+                    paramsBuilder
+                        .setAllowVideoNonSeamlessAdaptiveness(false)
+                        .setMaxVideoSize(1920, 1080)
+                        .setViewportSizeToPhysicalDisplaySize(this@ManagedPlayerInstance.context, true)
+                        .setExceedVideoConstraintsIfNecessary(false)
+                }
+                HardwareCodecQualityMode.BEST_MATCH -> {
+                    paramsBuilder
+                        .setAllowVideoNonSeamlessAdaptiveness(true)
+                        .setMaxVideoSize(if (supports4kUhd) 3840 else 1920, if (supports4kUhd) 2160 else 1080)
+                        .setMaxVideoBitrate(Int.MAX_VALUE)
+                        .apply {
+                            if (supports4kUhd) {
+                                setViewportSize(3840, 2160, false)
+                            } else {
+                                setViewportSizeToPhysicalDisplaySize(this@ManagedPlayerInstance.context, true)
+                            }
+                        }
+                        .setExceedVideoConstraintsIfNecessary(true)
+                }
+                HardwareCodecQualityMode.AUTO -> {
+                    paramsBuilder
+                        .setAllowVideoNonSeamlessAdaptiveness(true)
+                    if (supports4kUhd) {
+                        paramsBuilder
+                            .setMaxVideoSize(3840, 2160)
+                            .setMaxVideoBitrate(Int.MAX_VALUE)
+                            .setViewportSize(3840, 2160, false)
+                            .setExceedVideoConstraintsIfNecessary(true)
+                    } else {
+                        paramsBuilder
+                            .setViewportSizeToPhysicalDisplaySize(this@ManagedPlayerInstance.context, true)
+                            .setExceedVideoConstraintsIfNecessary(false)
+                    }
+                }
+            }
             if (preferAudioDescription) {
                 paramsBuilder.setPreferredAudioRoleFlags(C.ROLE_FLAG_DESCRIBES_VIDEO)
             }
@@ -419,39 +932,57 @@ class ManagedPlayerInstance(
             }
         }
 
+        // Izinkan non-IDR keyframes pada open-GOP MPEG-TS/HLS agar transisi channel & PTS discontinuity mulus tanpa beku
         val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
             DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
             DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
 
         val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingEnabled(!isLiveStream)
             .setTsExtractorFlags(tsFlags)
-            .setTsExtractorTimestampSearchBytes(1_000_000)
+            .setTsExtractorTimestampSearchBytes(
+                if (isLiveStream) TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES else 600_000
+            )
+
+        val loadErrorHandlingPolicy = DefaultLoadErrorHandlingPolicy(4)
 
         val mediaSourceFactory = if (resolved.mimeType == MimeTypes.APPLICATION_M3U8) {
             HlsMediaSource.Factory(tappedDataSourceFactory)
                 .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))
                 .setAllowChunklessPreparation(true)
+                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                 .apply {
                     if (localClearKeyManager != null) {
                         setDrmSessionManagerProvider { localClearKeyManager }
                     }
                 }
         } else {
-            DefaultMediaSourceFactory(tappedDataSourceFactory, extractorsFactory).apply {
-                if (localClearKeyManager != null) {
-                    setDrmSessionManagerProvider { localClearKeyManager }
+            DefaultMediaSourceFactory(tappedDataSourceFactory, extractorsFactory)
+                .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+                .apply {
+                    if (localClearKeyManager != null) {
+                        setDrmSessionManagerProvider { localClearKeyManager }
+                    }
                 }
-            }
         }
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(3000, 30000, 1000, 2000)
+            .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+            .setBufferDurationsMs(
+                effectiveBuffer.minBufferMs,
+                effectiveBuffer.maxBufferMs,
+                effectiveBuffer.playbackMs,
+                effectiveBuffer.rebufferMs
+            )
+            .setBackBuffer(5_000, false)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        measuredBitrateBps = 0
+        measuredRenderedFps = 0f
+        lockedNominalFps = 0f
         lastTrackVideoBitrateBps = 0
         lastTrackAudioBitrateBps = 0
+        consecutiveDropBursts.set(0)
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context).build()
         activeBandwidthMeter = bandwidthMeter
 
@@ -460,12 +991,27 @@ class ManagedPlayerInstance(
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setBandwidthMeter(bandwidthMeter)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+
+        // Lock playback clock at exact 1.0x speed so built-in hardware decoder maintains rock-steady FPS
+        player.playbackParameters = PlaybackParameters(1.0f, 1.0f)
 
         val mediaItemBuilder = MediaItem.Builder()
             .setUri(resolved.resolvedUrl)
         if (!resolved.mimeType.isNullOrBlank()) {
             mediaItemBuilder.setMimeType(resolved.mimeType)
+        }
+        if (isLiveStream) {
+            mediaItemBuilder.setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setTargetOffsetMs(effectiveBuffer.liveTargetOffsetMs)
+                    .setMinOffsetMs((effectiveBuffer.playbackMs / 2L).coerceAtLeast(500L))
+                    .setMaxOffsetMs(effectiveBuffer.liveMaxOffsetMs)
+                    .setMinPlaybackSpeed(1.0f)
+                    .setMaxPlaybackSpeed(1.0f)
+                    .build()
+            )
         }
         ClearKeyDrmHelper.applyToMediaItemBuilder(mediaItemBuilder, drmConfig)
 
@@ -474,12 +1020,23 @@ class ManagedPlayerInstance(
             private var audioDisabledAfterError = false
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                _isBuffering.value = playbackState == Player.STATE_BUFFERING
+                val buffering = playbackState == Player.STATE_BUFFERING
+                _isBuffering.value = buffering
                 _isPlaying.value = player.isPlaying
                 when (playbackState) {
-                    Player.STATE_BUFFERING -> syncMediaSession(PlaybackState.STATE_BUFFERING)
+                    Player.STATE_BUFFERING -> {
+                        if (_playbackStatus.value != StreamPlaybackStatus.RECONNECTING &&
+                            _playbackStatus.value != StreamPlaybackStatus.LOADING
+                        ) {
+                            _playbackStatus.value = StreamPlaybackStatus.BUFFERING
+                            _statusDetail.value = "Buffering..."
+                        }
+                        syncMediaSession(PlaybackState.STATE_BUFFERING)
+                    }
                     Player.STATE_READY -> {
                         _errorMessage.value = null
+                        _playbackStatus.value = StreamPlaybackStatus.LIVE
+                        _statusDetail.value = "Live"
                         updateTracksAndTech(player, drmConfig?.schemeLabel ?: "Bebas Enkripsi (FTA)")
                         syncMediaSession(if (player.isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED)
                         if (!tsProbedThisSession && resolved.resolvedUrl.contains(".m3u8", ignoreCase = true)) {
@@ -487,12 +1044,21 @@ class ManagedPlayerInstance(
                             probeTsMetadataIfHttp(resolved)
                         }
                     }
-                    Player.STATE_ENDED -> syncMediaSession(PlaybackState.STATE_STOPPED)
+                    Player.STATE_ENDED -> {
+                        syncMediaSession(PlaybackState.STATE_STOPPED)
+                        if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                            scheduleAutoReconnect("Aliran terputus, menyambungkan ulang...")
+                        }
+                    }
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _isPlaying.value = isPlaying
+                if (isPlaying && player.playbackState == Player.STATE_READY) {
+                    _playbackStatus.value = StreamPlaybackStatus.LIVE
+                    _statusDetail.value = "Live"
+                }
                 syncMediaSession(if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED)
             }
 
@@ -500,15 +1066,43 @@ class ManagedPlayerInstance(
                 updateTracksAndTech(player, drmConfig?.schemeLabel ?: "Bebas Enkripsi (FTA)")
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    Log.d(TAG, "onVideoSizeChanged: ${videoSize.width}x${videoSize.height} ratio=${videoSize.pixelWidthHeightRatio}")
+                    consecutiveDropBursts.set(0)
+                    _techInfo.value = _techInfo.value.copy(
+                        width = videoSize.width,
+                        height = videoSize.height
+                    )
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                lastDiscontinuityAtMs = SystemClock.elapsedRealtime()
+                consecutiveDropBursts.set(0)
+                Log.d(
+                    TAG,
+                    "onPositionDiscontinuity reason=$reason oldMs=${oldPosition.positionMs} newMs=${newPosition.positionMs}"
+                )
+            }
+
             override fun onCues(cueGroup: CueGroup) {
+                if (!_teletextState.value.isOpen) return
                 val cueTexts = cueGroup.cues.mapNotNull { it.text?.toString()?.trim() }.filter { it.isNotEmpty() }
                 if (cueTexts.isNotEmpty()) {
-                    liveCueLines.addAll(cueTexts)
-                    while (liveCueLines.size > 18) liveCueLines.removeAt(0)
+                    val snapshot = synchronized(liveCueLock) {
+                        liveCueLines.addAll(cueTexts)
+                        while (liveCueLines.size > 18) liveCueLines.removeAt(0)
+                        liveCueLines.toList()
+                    }
                     val cur = _teletextState.value
-                    if (!cur.isHold) {
+                    if (cur.isOpen && !cur.isHold) {
                         _teletextState.value = cur.copy(
-                            liveCueLines = liveCueLines.toList(),
+                            liveCueLines = snapshot,
                             hasLiveCuesSignal = true,
                             signalStatusText = if (cur.hasLiveEbuSignal) {
                                 "EBU Teletext + Subtitel Aktif (${cur.livePages.size} hal.)"
@@ -526,8 +1120,13 @@ class ManagedPlayerInstance(
                     val nextAttempt = retryAttempt + 1
                     val nextResolved: ResolvedStream
                     val nextNoCookies: Boolean
-                    when (nextAttempt) {
-                        1 -> {
+                    when {
+                        nextAttempt == 1 && channel.userAgent.isNotBlank() && !forceNoCookies -> {
+                            // Pertahankan HTTP User-Agent kustom dari playlist pada percobaan ulang pertama
+                            nextResolved = resolved.copy(resolvedUrl = resolved.originalUrl)
+                            nextNoCookies = true
+                        }
+                        nextAttempt == 1 -> {
                             val keptRef = resolved.headers["Referer"]
                             val h = buildMap<String, String> {
                                 put("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
@@ -540,7 +1139,7 @@ class ManagedPlayerInstance(
                             )
                             nextNoCookies = false
                         }
-                        2 -> {
+                        nextAttempt == 2 -> {
                             nextResolved = resolved.copy(
                                 resolvedUrl = resolved.originalUrl,
                                 headers = mapOf(
@@ -572,7 +1171,8 @@ class ManagedPlayerInstance(
                             preferAudioDescription = preferAudioDescription,
                             retryAttempt = nextAttempt,
                             containerFallbackAttempt = containerFallbackAttempt,
-                            forceNoCookies = nextNoCookies
+                            forceNoCookies = nextNoCookies,
+                            isLiveStream = isLiveStream
                         )
                     }
                     return
@@ -591,22 +1191,26 @@ class ManagedPlayerInstance(
                             preferAudioDescription = preferAudioDescription,
                             retryAttempt = nextAttempt,
                             containerFallbackAttempt = containerFallbackAttempt,
-                            forceNoCookies = forceNoCookies
+                            forceNoCookies = forceNoCookies,
+                            isLiveStream = isLiveStream
                         )
                     }
                     return
                 }
 
-                // Container / manifest mismatch fallback (e.g., Astra /play/ without .m3u8 or mislabeled MPEG-TS)
+                // Container / manifest / open-GOP mismatch fallback (e.g., Astra /play/ without .m3u8 or open-GOP TS)
                 val isContainerOrManifestError = error.errorCode in setOf(
                     PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                     PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
                     PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
-                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_DECODING_FAILED
                 ) || hasUnrecognizedInputFormat(error)
                 if (isContainerOrManifestError && containerFallbackAttempt < 2) {
                     val nextMime = when {
                         containerFallbackAttempt == 0 && resolved.mimeType == MimeTypes.VIDEO_MP2T ->
+                            MimeTypes.VIDEO_MP2T // First retry toggles FLAG_ALLOW_NON_IDR_KEYFRAMES for open-GOP TS
+                        containerFallbackAttempt == 1 && resolved.mimeType == MimeTypes.VIDEO_MP2T ->
                             MimeTypes.APPLICATION_M3U8
                         containerFallbackAttempt == 0 && resolved.mimeType == MimeTypes.APPLICATION_M3U8 ->
                             MimeTypes.VIDEO_MP2T
@@ -627,7 +1231,8 @@ class ManagedPlayerInstance(
                             preferAudioDescription = preferAudioDescription,
                             retryAttempt = retryAttempt,
                             containerFallbackAttempt = containerFallbackAttempt + 1,
-                            forceNoCookies = forceNoCookies
+                            forceNoCookies = forceNoCookies,
+                            isLiveStream = isLiveStream
                         )
                     }
                     return
@@ -649,13 +1254,64 @@ class ManagedPlayerInstance(
                     _errorMessage.value = "Dekoder audio ($failedMime) tidak tersedia — memutar video"
                     return
                 }
+
+                // Disable text renderer gracefully if a faulty subtitle/teletext track caused a renderer error
+                if (exoErr != null &&
+                    exoErr.type == ExoPlaybackException.TYPE_RENDERER &&
+                    (failedMime.startsWith("text/") || failedMime.startsWith("application/"))
+                ) {
+                    trackSelector.setParameters(
+                        trackSelector.buildUponParameters().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    )
+                    player.prepare()
+                    player.playWhenReady = true
+                    return
+                }
+
+                // Safe Hardware -> Next HW / Software fallback when AVC/HEVC/MPEG-2 hardware MediaCodec fails on a stream
+                val codecErrorInfo = extractMediaCodecErrorInfo(error)
+                val isVideoDecoderFailure = (exoErr?.type == ExoPlaybackException.TYPE_RENDERER && failedMime.startsWith("video/")) ||
+                    codecErrorInfo.isCodecOrDecoderError ||
+                    error.errorCode in setOf(
+                        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+                        PlaybackException.ERROR_CODE_DECODING_FAILED,
+                        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+                    )
+                if (isVideoDecoderFailure && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
+                    val reason = "Codec HW error (${codecErrorInfo.summary.ifBlank { failedMime.ifBlank { error.errorCodeName } }})"
+                    triggerHardwareFallback(
+                        reason = reason,
+                        channel = channel,
+                        resolved = resolved,
+                        decoder = decoder,
+                        preferAudioDescription = preferAudioDescription,
+                        retryAttempt = retryAttempt,
+                        containerFallbackAttempt = containerFallbackAttempt,
+                        forceNoCookies = forceNoCookies,
+                        isLiveStream = isLiveStream,
+                        explicitFailedCodecName = codecErrorInfo.decoderName
+                    )
+                    return
+                }
+
+                // Progressive auto-reconnect on live stream network/decoder errors
+                if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                    val causeText = if (httpCode != null) "HTTP $httpCode" else error.errorCodeName
+                    scheduleAutoReconnect("Gangguan jaringan/dekoder ($causeText)")
+                    return
+                }
+
                 _isBuffering.value = false
+                _playbackStatus.value = StreamPlaybackStatus.FAILED
                 syncMediaSession(PlaybackState.STATE_ERROR)
-                _errorMessage.value = if (httpCode != null) {
+                val finalErr = if (httpCode != null) {
                     "Server menolak akses stream (HTTP $httpCode)"
                 } else {
                     "Playback error (${error.errorCodeName}): ${error.message ?: "Stream tidak tersedia"}"
                 }
+                _statusDetail.value = finalErr
+                _errorMessage.value = finalErr
             }
         })
 
@@ -665,6 +1321,7 @@ class ManagedPlayerInstance(
                 loadEventInfo: LoadEventInfo,
                 mediaLoadData: MediaLoadData
             ) {
+                // Rely strictly on Content Bitrate declared in format/manifest metadata (never demuxed transfer size)
                 val fmt = mediaLoadData.trackFormat
                 if (fmt != null) {
                     val fmtBitrate = listOf(fmt.bitrate, fmt.averageBitrate, fmt.peakBitrate)
@@ -674,15 +1331,6 @@ class ManagedPlayerInstance(
                             C.TRACK_TYPE_VIDEO -> lastTrackVideoBitrateBps = fmtBitrate
                             C.TRACK_TYPE_AUDIO -> lastTrackAudioBitrateBps = fmtBitrate
                         }
-                    }
-                }
-                if (loadEventInfo.bytesLoaded > 0 && loadEventInfo.loadDurationMs > 0) {
-                    val segmentBps = ((loadEventInfo.bytesLoaded * 8L * 1000L) / loadEventInfo.loadDurationMs)
-                        .toInt().coerceIn(8_000, 100_000_000)
-                    measuredBitrateBps = if (measuredBitrateBps == 0) {
-                        segmentBps
-                    } else {
-                        ((measuredBitrateBps * 0.7f) + (segmentBps * 0.3f)).toInt()
                     }
                 }
             }
@@ -695,6 +1343,63 @@ class ManagedPlayerInstance(
                 val br = listOf(format.bitrate, format.averageBitrate, format.peakBitrate)
                     .firstOrNull { it > 0 } ?: 0
                 if (br > 0) lastTrackVideoBitrateBps = br
+                if (format.frameRate > 0f) {
+                    lockedNominalFps = snapBroadcastFps(format.frameRate)
+                }
+                Log.d(TAG, "onVideoInputFormatChanged: ${format.sampleMimeType} ${format.width}x${format.height} @ ${format.frameRate}fps")
+            }
+
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long
+            ) {
+                activeVideoDecoderName = decoderName
+                activeVideoDecoderIsHardware = isHardwareDecoderName(decoderName)
+                Log.d(TAG, "onVideoDecoderInitialized: $decoderName hw=$activeVideoDecoderIsHardware (${initializationDurationMs}ms)")
+            }
+
+            override fun onVideoCodecError(
+                eventTime: AnalyticsListener.EventTime,
+                videoCodecError: Exception
+            ) {
+                Log.w(TAG, "onVideoCodecError on $activeVideoDecoderName: ${videoCodecError.message}", videoCodecError)
+            }
+
+            override fun onAudioCodecError(
+                eventTime: AnalyticsListener.EventTime,
+                audioCodecError: Exception
+            ) {
+                Log.w(TAG, "onAudioCodecError: ${audioCodecError.message}", audioCodecError)
+            }
+
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long
+            ) {
+                val inGrace = (SystemClock.elapsedRealtime() - lastDiscontinuityAtMs) < 3_000L
+                if (!inGrace && droppedFrames >= 25 && elapsedMs in 1L..5_000L) {
+                    val bursts = consecutiveDropBursts.incrementAndGet()
+                    Log.w(TAG, "High frame drop burst #$bursts: $droppedFrames frames in ${elapsedMs}ms (decoder=$activeVideoDecoderName)")
+                    if (bursts >= 2 && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
+                        triggerHardwareFallback(
+                            reason = "Frame drop tinggi ($droppedFrames frame) pada dekoder hardware",
+                            channel = channel,
+                            resolved = resolved,
+                            decoder = decoder,
+                            preferAudioDescription = preferAudioDescription,
+                            retryAttempt = retryAttempt,
+                            containerFallbackAttempt = containerFallbackAttempt,
+                            forceNoCookies = forceNoCookies,
+                            isLiveStream = isLiveStream,
+                            explicitFailedCodecName = activeVideoDecoderName
+                        )
+                    }
+                } else if (droppedFrames < 10) {
+                    consecutiveDropBursts.set(0)
+                }
             }
 
             override fun onAudioInputFormatChanged(
@@ -708,20 +1413,259 @@ class ManagedPlayerInstance(
             }
         })
 
+        applyDeinterlaceVideoParams(player, currentDeinterlaceMode)
+
+        // Release ExoPlayer sebelumnya tepat sebelum memasang player baru tanpa memancarkan null
+        // sehingga PlayerView / SurfaceView tidak mengalami recreate/flicker antar saluran.
+        val previousPlayer = _exoPlayer.value
+        if (previousPlayer != null) {
+            runCatching {
+                previousPlayer.playWhenReady = false
+                previousPlayer.stop()
+                previousPlayer.clearVideoSurface()
+                previousPlayer.release()
+            }
+        }
         _exoPlayer.value = player
         player.setMediaItem(mediaItemBuilder.build())
         player.playWhenReady = true
         player.prepare()
 
         startTelemetryPolling(player, drmConfig?.schemeLabel ?: "Bebas Enkripsi (FTA)")
+        startStallWatchdog(
+            player = player,
+            channel = channel,
+            resolved = resolved,
+            decoder = decoder,
+            effectiveAccel = effectiveAccel,
+            preferAudioDescription = preferAudioDescription,
+            retryAttempt = retryAttempt,
+            containerFallbackAttempt = containerFallbackAttempt,
+            forceNoCookies = forceNoCookies,
+            isLiveStream = isLiveStream
+        )
+    }
+
+    private fun triggerHardwareFallback(
+        reason: String,
+        channel: Channel,
+        resolved: ResolvedStream,
+        decoder: DecoderEngine,
+        preferAudioDescription: Boolean,
+        retryAttempt: Int,
+        containerFallbackAttempt: Int,
+        forceNoCookies: Boolean,
+        isLiveStream: Boolean,
+        explicitFailedCodecName: String?
+    ) {
+        val candidateToQuarantine = explicitFailedCodecName?.takeIf { it.isNotBlank() && it != "-" }
+            ?: activeVideoDecoderName.takeIf { it.isNotBlank() && it != "-" }
+        if (candidateToQuarantine != null && isHardwareDecoderName(candidateToQuarantine)) {
+            quarantinedHwDecoders.add(candidateToQuarantine)
+        }
+        disableAsyncQueueingForChannel = true
+        disableFrameRateChangeForChannel = true
+
+        val nextMode = if (hwRetryCountForChannel == 0 && !candidateToQuarantine.isNullOrBlank()) {
+            hwRetryCountForChannel = 1
+            DecoderAccelerationMode.HARDWARE
+        } else {
+            DecoderAccelerationMode.SOFTWARE
+        }
+        if (nextMode == DecoderAccelerationMode.SOFTWARE) {
+            activeSessionAccelerationOverride = DecoderAccelerationMode.SOFTWARE
+        }
+        activeDecoderFallbackReason = reason
+        Log.w(TAG, "HW fallback triggered ($reason). Quarantine=$candidateToQuarantine -> nextMode=$nextMode")
+
+        _playbackStatus.value = StreamPlaybackStatus.RECONNECTING
+        _statusDetail.value = if (nextMode == DecoderAccelerationMode.SOFTWARE) {
+            "Beralih ke Dekoder Software ($reason)"
+        } else {
+            "Mencoba dekoder hardware alternatif..."
+        }
+        _errorMessage.value = null
+        loadJob?.cancel()
+        watchdogJob?.cancel()
+        loadJob = scope.launch {
+            delay(250L)
+            if (isActive && currentChannel?.id == channel.id) {
+                prepareExoPlayer(
+                    channel = channel,
+                    resolved = resolved,
+                    decoder = decoder,
+                    preferAudioDescription = preferAudioDescription,
+                    retryAttempt = retryAttempt,
+                    containerFallbackAttempt = containerFallbackAttempt,
+                    forceNoCookies = forceNoCookies,
+                    isLiveStream = isLiveStream,
+                    sessionAccelerationOverride = nextMode
+                )
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnect(reason: String) {
+        val ch = currentChannel ?: return
+        if (isLocalRecordingSession) return
+        if (reconnectJob?.isActive == true) return
+        val nextAttempt = activeAutoReconnectCount + 1
+        if (nextAttempt > MAX_AUTO_RECONNECT) {
+            _isBuffering.value = false
+            _playbackStatus.value = StreamPlaybackStatus.FAILED
+            _statusDetail.value = "$reason — silakan tekan Muat Ulang"
+            _errorMessage.value = "$reason (gagal setelah $MAX_AUTO_RECONNECT percobaan)"
+            return
+        }
+        activeAutoReconnectCount = nextAttempt
+        _reconnectAttempt.value = nextAttempt
+        _playbackStatus.value = StreamPlaybackStatus.RECONNECTING
+        _isBuffering.value = true
+        _errorMessage.value = null
+        val waitMs = when (nextAttempt) {
+            1 -> 2_000L
+            2 -> 4_000L
+            else -> 6_000L
+        }
+        _statusDetail.value = "$reason • Percobaan $nextAttempt/$MAX_AUTO_RECONNECT (${waitMs / 1000}d)"
+        watchdogJob?.cancel()
+        loadJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(waitMs)
+            if (isActive && currentChannel?.id == ch.id) {
+                resetSessionParsers()
+                startChannelLoad(ch, activeDecoder, currentAudioMode, currentPreferAudioDescription)
+            }
+        }
+    }
+
+    private fun startStallWatchdog(
+        player: ExoPlayer,
+        channel: Channel,
+        resolved: ResolvedStream,
+        decoder: DecoderEngine,
+        effectiveAccel: DecoderAccelerationMode,
+        preferAudioDescription: Boolean,
+        retryAttempt: Int,
+        containerFallbackAttempt: Int,
+        forceNoCookies: Boolean,
+        isLiveStream: Boolean
+    ) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            var lastFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+            var lastPos = player.currentPosition
+            var lastBytes = liveByteCounter.get()
+            var videoFrozenSec = 0
+            var networkStagnantSec = 0
+            var bufferingSec = 0
+            var stableSec = 0
+
+            while (isActive && _exoPlayer.value === player && currentChannel?.id == channel.id) {
+                delay(1_000L)
+                val status = _playbackStatus.value
+                if (status == StreamPlaybackStatus.FAILED || status == StreamPlaybackStatus.RECONNECTING) {
+                    continue
+                }
+                val pbState = player.playbackState
+                val maxBufferingSec = maxOf(10, (currentBufferSizeMode.playbackMs / 1000) + 9)
+                val inGrace = (SystemClock.elapsedRealtime() - lastDiscontinuityAtMs) < 3_000L
+                if (pbState == Player.STATE_BUFFERING && player.playWhenReady) {
+                    bufferingSec++
+                    videoFrozenSec = 0
+                    networkStagnantSec = 0
+                    stableSec = 0
+                    if (isLiveStream && bufferingSec >= maxBufferingSec) {
+                        scheduleAutoReconnect("Buffering terlalu lama")
+                        break
+                    }
+                } else if (pbState == Player.STATE_READY && player.isPlaying && !inGrace) {
+                    bufferingSec = 0
+                    val curFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+                    val curPos = player.currentPosition
+                    val curBytes = liveByteCounter.get()
+                    val hasVideo = !channel.isRadio && (player.videoFormat != null || _techInfo.value.height > 0)
+
+                    val videoFroze = hasVideo && curFrames > 0 && curFrames == lastFrames
+                    val streamAdvancing = curPos != lastPos || curBytes != lastBytes
+
+                    if (videoFroze && streamAdvancing && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
+                        videoFrozenSec++
+                        stableSec = 0
+                        if (videoFrozenSec >= 4) {
+                            triggerHardwareFallback(
+                                reason = "Video membeku (HW decode macet)",
+                                channel = channel,
+                                resolved = resolved,
+                                decoder = decoder,
+                                preferAudioDescription = preferAudioDescription,
+                                retryAttempt = retryAttempt,
+                                containerFallbackAttempt = containerFallbackAttempt,
+                                forceNoCookies = forceNoCookies,
+                                isLiveStream = isLiveStream,
+                                explicitFailedCodecName = activeVideoDecoderName
+                            )
+                            break
+                        }
+                    } else if (videoFroze || (isLiveStream && !streamAdvancing)) {
+                        networkStagnantSec++
+                        videoFrozenSec = if (videoFroze) videoFrozenSec + 1 else 0
+                        stableSec = 0
+                        if (networkStagnantSec >= 7 && isLiveStream) {
+                            scheduleAutoReconnect(
+                                if (videoFroze) "Gambar siaran membeku" else "Aliran data terhenti"
+                            )
+                            break
+                        }
+                    } else {
+                        videoFrozenSec = 0
+                        networkStagnantSec = 0
+                        stableSec++
+                        if (stableSec >= 5 && activeAutoReconnectCount > 0) {
+                            activeAutoReconnectCount = 0
+                            _reconnectAttempt.value = 0
+                        }
+                    }
+                    lastFrames = curFrames
+                    lastPos = curPos
+                    lastBytes = curBytes
+                } else {
+                    bufferingSec = 0
+                    videoFrozenSec = 0
+                    networkStagnantSec = 0
+                }
+            }
+        }
     }
 
     private fun startTelemetryPolling(player: ExoPlayer, drmLabel: String) {
         telemetryJob?.cancel()
         telemetryJob = scope.launch {
-            while (isActive) {
-                updateTracksAndTech(player, drmLabel)
+            var prevTickMs = SystemClock.elapsedRealtime()
+            var prevRenderedFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+
+            while (isActive && _exoPlayer.value === player) {
                 delay(1500L)
+                val nowMs = SystemClock.elapsedRealtime()
+                val elapsedMs = (nowMs - prevTickMs).coerceAtLeast(1L)
+
+                val curFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: prevRenderedFrames
+                val frameDelta = (curFrames - prevRenderedFrames).coerceAtLeast(0)
+                if (lockedNominalFps <= 0f && player.isPlaying && player.playbackState == Player.STATE_READY && frameDelta > 0) {
+                    val rawFps = (frameDelta * 1000f) / elapsedMs.toFloat()
+                    if (rawFps in 10f..125f) {
+                        measuredRenderedFps = if (measuredRenderedFps <= 0f) {
+                            rawFps
+                        } else {
+                            (measuredRenderedFps * 0.55f) + (rawFps * 0.45f)
+                        }
+                    }
+                }
+
+                prevTickMs = nowMs
+                prevRenderedFrames = curFrames
+
+                updateTracksAndTech(player, drmLabel)
             }
         }
     }
@@ -817,36 +1761,56 @@ class ManagedPlayerInstance(
 
         val width = (vFmt?.width ?: selectedVideo?.width ?: 0).coerceAtLeast(0)
         val height = (vFmt?.height ?: selectedVideo?.height ?: 0).coerceAtLeast(0)
-        val fps = (vFmt?.frameRate ?: selectedVideo?.frameRate ?: 0f).coerceAtLeast(0f)
+        val tsMeta = parsedTsMeta
+
+        // Lock nominal broadcast FPS once established so built-in hardware playback readout stays steady
+        val candidateFps = listOf(
+            vFmt?.frameRate?.takeIf { it > 0f } ?: 0f,
+            selectedVideo?.frameRate?.takeIf { it > 0f } ?: 0f,
+            tsMeta?.videoFrameRateFps?.takeIf { it > 0f } ?: 0f
+        ).firstOrNull { it > 0f } ?: snapBroadcastFps(measuredRenderedFps)
+
+        if (lockedNominalFps <= 0f && candidateFps > 0f) {
+            lockedNominalFps = snapBroadcastFps(candidateFps)
+        }
+        val fps = if (lockedNominalFps > 0f) lockedNominalFps else 0f
+
+        // Strict Content Bitrate (container format bitrate or ES PTS content bitrate; never demuxed TS/HTTP byte rate)
         val vBitrate = listOf(
             vFmt?.bitrate ?: 0,
             vFmt?.averageBitrate ?: 0,
             vFmt?.peakBitrate ?: 0,
             selectedVideo?.bitrateBps ?: 0,
-            lastTrackVideoBitrateBps
+            lastTrackVideoBitrateBps,
+            tsMeta?.videoContentBitrateBps ?: 0
         ).firstOrNull { it > 0 } ?: 0
         val aBitrate = listOf(
             aFmt?.bitrate ?: 0,
             aFmt?.averageBitrate ?: 0,
             aFmt?.peakBitrate ?: 0,
             selectedAudio?.bitrateBps ?: 0,
-            lastTrackAudioBitrateBps
+            lastTrackAudioBitrateBps,
+            tsMeta?.audioContentBitrateBps ?: 0
         ).firstOrNull { it > 0 } ?: 0
-
-        val effectiveMeasuredBitrate = if (measuredBitrateBps > 0) {
-            measuredBitrateBps
-        } else {
-            activeBandwidthMeter?.bitrateEstimate?.toInt()?.takeIf { it in 8_000..100_000_000 } ?: 0
-        }
 
         val channels = (aFmt?.channelCount ?: selectedAudio?.channels ?: 0).coerceAtLeast(0)
         val sampleRate = (aFmt?.sampleRate ?: selectedAudio?.sampleRate ?: 0).coerceAtLeast(0)
-        val tsMeta = parsedTsMeta
         val vFields = StreamMediaMetadataExtractor.deriveVideoFields(vFmt, tsMeta, width, height)
         val aFields = StreamMediaMetadataExtractor.deriveAudioFields(aFmt, tsMeta, channels, sampleRate)
 
         _techInfo.value = _techInfo.value.copy(
             activeDecoder = activeDecoder,
+            accelerationMode = currentAccelerationMode,
+            hardwareQualityMode = currentQualityMode,
+            amlogicCodecEnabled = currentAmlogicEnabled,
+            useDeviceBuiltInHardware = currentUseDeviceBuiltInHardware,
+            streamBufferSizeMode = currentBufferSizeMode,
+            deinterlaceMode = currentDeinterlaceMode,
+            videoDecoderName = activeVideoDecoderName,
+            isHardwareVideoDecoder = activeVideoDecoderIsHardware,
+            activeUserAgent = currentActiveUserAgent,
+            activeOrigin = currentActiveOrigin,
+            activeReferer = currentActiveReferer,
             videoCodec = vFmt?.sampleMimeType ?: selectedVideo?.codec ?: "-",
             width = width,
             height = height,
@@ -854,7 +1818,7 @@ class ManagedPlayerInstance(
             videoBitrateBps = vBitrate,
             audioCodec = aFmt?.sampleMimeType ?: selectedAudio?.codec ?: "-",
             audioBitrateBps = aBitrate,
-            measuredStreamBitrateBps = effectiveMeasuredBitrate,
+            measuredStreamBitrateBps = 0,
             audioSampleRate = sampleRate,
             audioChannels = channels,
             audioChannelMode = audioProcessor.mode,
@@ -864,6 +1828,13 @@ class ManagedPlayerInstance(
             drmScheme = drmLabel,
             droppedFrames = player.videoDecoderCounters?.droppedBufferCount ?: 0,
             bufferedMs = player.totalBufferedDuration,
+            bufferStateLabel = when (player.playbackState) {
+                Player.STATE_BUFFERING -> "BUFFERING"
+                Player.STATE_READY -> if (player.isPlaying) "LIVE / READY" else "PAUSED"
+                Player.STATE_ENDED -> "ENDED"
+                else -> "IDLE"
+            },
+            decoderFallbackReason = activeDecoderFallbackReason,
             videoPid = vFields["pid"] ?: "-",
             videoFormatVersion = vFields["version"] ?: "-",
             videoProfile = vFields["profile"] ?: "-",
@@ -949,6 +1920,10 @@ class ManagedPlayerInstance(
     }
 
     fun selectVideoTrack(info: VideoTrackInfo?) {
+        if (_usingLibVlc.value) {
+            libVlcAdapter?.selectVideoTrack(info)
+            return
+        }
         val player = _exoPlayer.value ?: return
         val builder = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
@@ -960,6 +1935,10 @@ class ManagedPlayerInstance(
     }
 
     fun selectAudioTrack(info: AudioTrackInfo) {
+        if (_usingLibVlc.value) {
+            libVlcAdapter?.selectAudioTrack(info)
+            return
+        }
         val player = _exoPlayer.value ?: return
         if (info.groupIndex !in activeTrackGroups.indices) return
         val group = activeTrackGroups[info.groupIndex]
@@ -970,6 +1949,10 @@ class ManagedPlayerInstance(
     }
 
     fun selectSubtitleTrack(info: SubtitleTrackInfo?) {
+        if (_usingLibVlc.value) {
+            libVlcAdapter?.selectSubtitleTrack(info)
+            return
+        }
         val player = _exoPlayer.value ?: return
         val builder = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
@@ -987,16 +1970,23 @@ class ManagedPlayerInstance(
         val prev = _teletextState.value
         _teletextState.value = prev.copy(isOpen = open, digitBuffer = "")
         if (open) {
-            // Auto-enable Teletext or primary caption track so Media3 emits cues when present
+            // Auto-enable Teletext or primary caption track only if user had none selected
             val tracks = _subtitleTracks.value
             if (tracks.isNotEmpty() && tracks.none { it.isSelected }) {
                 val target = tracks.firstOrNull { it.isTeletext } ?: tracks.first()
+                teletextAutoSelectedTrack = true
                 selectSubtitleTrack(target)
             }
             startTeletextReader()
         } else {
             teletextSnifferJob?.cancel()
             teletextSnifferJob = null
+            teletextChunkChannel?.close()
+            teletextChunkChannel = null
+            if (teletextAutoSelectedTrack) {
+                teletextAutoSelectedTrack = false
+                runCatching { selectSubtitleTrack(null) }
+            }
         }
     }
 
@@ -1061,17 +2051,18 @@ class ManagedPlayerInstance(
 
     private fun handleTappedTsChunk(chunk: ByteArray) {
         if (chunk.isEmpty()) return
+        liveByteCounter.addAndGet(chunk.size.toLong())
 
-        // Capture up to 240 KB once per stream to inspect PAT/PMT/PIDs/scan order/PTS delay without opening a second HTTP connection
+        // Capture up to 320 KB once per stream to inspect PAT/PMT/PIDs/ES Content Bitrate/PTS delay without a second HTTP connection
         if (!tsMetaParsedOnce) {
             var batchToParse: ByteArray? = null
             synchronized(tsMetaLock) {
                 if (!tsMetaParsedOnce) {
-                    if (tsMetaCaptureBuffer.size() < 240 * 1024) {
-                        val space = (240 * 1024) - tsMetaCaptureBuffer.size()
+                    if (tsMetaCaptureBuffer.size() < 320 * 1024) {
+                        val space = (320 * 1024) - tsMetaCaptureBuffer.size()
                         tsMetaCaptureBuffer.write(chunk, 0, minOf(chunk.size, space))
                     }
-                    if (tsMetaCaptureBuffer.size() >= 96 * 1024) {
+                    if (tsMetaCaptureBuffer.size() >= 256 * 1024) {
                         tsMetaParsedOnce = true
                         batchToParse = tsMetaCaptureBuffer.toByteArray()
                         tsMetaCaptureBuffer.reset()
@@ -1081,22 +2072,48 @@ class ManagedPlayerInstance(
             if (batchToParse != null) {
                 val bytes = batchToParse!!
                 scope.launch(Dispatchers.Default) {
-                    val parsed = StreamMediaMetadataExtractor.parseTsSegment(bytes)
-                    if (parsed.videoPid != null || parsed.audioPid != null) {
-                        parsedTsMeta = parsed
+                    runCatching {
+                        val parsed = StreamMediaMetadataExtractor.parseTsSegment(bytes)
+                        if (parsed.videoPid != null || parsed.audioPid != null) {
+                            parsedTsMeta = parsed
+                        }
                     }
                 }
             }
         }
 
-        // Feed live EBU Teletext packets directly from ExoPlayer's active TS stream
+        // Enqueue chunk into a single bounded worker channel (prevents coroutine storms & post-close races)
         val curState = _teletextState.value
         if (curState.isOpen && !curState.isHold) {
-            scope.launch(Dispatchers.Default) {
-                val pages = synchronized(teletextParseLock) {
-                    ebuTeletextParser.feedTsBytes(chunk)
+            teletextChunkChannel?.trySend(chunk)
+        }
+    }
+
+    private fun startTeletextReader() {
+        val cur = _teletextState.value
+        if (!cur.hasLiveEbuSignal && !cur.hasLiveCuesSignal) {
+            _teletextState.value = cur.copy(
+                signalStatusText = if (_subtitleTracks.value.isNotEmpty()) {
+                    "Trek teks siaran siap • Tekan 888"
+                } else {
+                    "Menunggu paket EBU Teletext (PES 0xBD) dari stream..."
                 }
-                if (pages.isNotEmpty()) {
+            )
+        }
+        teletextSnifferJob?.cancel()
+        teletextChunkChannel?.close()
+        val channel = CoroutineChannel<ByteArray>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        teletextChunkChannel = channel
+        teletextSnifferJob = scope.launch(Dispatchers.Default) {
+            for (chunk in channel) {
+                if (!isActive || !_teletextState.value.isOpen) break
+                if (_teletextState.value.isHold) continue
+                val pages = runCatching {
+                    synchronized(teletextParseLock) {
+                        ebuTeletextParser.feedTsBytes(chunk)
+                    }
+                }.getOrDefault(emptyMap())
+                if (pages.isNotEmpty() && _teletextState.value.isOpen) {
                     val latest = _teletextState.value
                     if (!latest.isHold) {
                         val autoPage = if (!latest.hasManualPageSelection && !pages.containsKey(latest.currentPage)) {
@@ -1116,17 +2133,81 @@ class ManagedPlayerInstance(
         }
     }
 
-    private fun startTeletextReader() {
-        val cur = _teletextState.value
-        if (!cur.hasLiveEbuSignal && !cur.hasLiveCuesSignal) {
-            _teletextState.value = cur.copy(
-                signalStatusText = if (_subtitleTracks.value.isNotEmpty()) {
-                    "Trek teks siaran siap • Tekan 888"
-                } else {
-                    "Menunggu paket EBU Teletext (PES 0xBD) dari stream..."
-                }
-            )
+    private fun buildMediaCodecSelector(
+        decoder: DecoderEngine,
+        accelMode: DecoderAccelerationMode,
+        qualityMode: HardwareCodecQualityMode,
+        amlogicEnabled: Boolean,
+        disabledCodecNames: Set<String>,
+        quarantinedCodecNames: Set<String>,
+        preferBuiltInHardware: Boolean
+    ): MediaCodecSelector = MediaCodecSelector { mimeType, requiresSecure, requiresTunneling ->
+        val all = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecure, requiresTunneling)
+        if (!mimeType.startsWith("video/", ignoreCase = true) && !mimeType.startsWith("audio/", ignoreCase = true)) {
+            return@MediaCodecSelector all
         }
+        EngineMediaCodecCatalog.rankDecoderInfos(
+            mimeType = mimeType,
+            availableInfos = all,
+            decoder = decoder,
+            accelMode = accelMode,
+            qualityMode = qualityMode,
+            amlogicEnabled = amlogicEnabled,
+            disabledCodecNames = disabledCodecNames,
+            quarantinedCodecNames = quarantinedCodecNames,
+            preferBuiltInHardware = preferBuiltInHardware
+        )
+    }
+
+    private data class CodecErrorMeta(
+        val isCodecOrDecoderError: Boolean,
+        val decoderName: String?,
+        val summary: String
+    )
+
+    private fun extractMediaCodecErrorInfo(error: Throwable?): CodecErrorMeta {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 12) {
+            when (cur) {
+                is MediaCodecRenderer.DecoderInitializationException -> {
+                    val name = cur.codecInfo?.name
+                    return CodecErrorMeta(true, name, "Init gagal: ${name ?: cur.mimeType.orEmpty()}")
+                }
+                is MediaCodecDecoderException -> {
+                    val name = cur.codecInfo?.name
+                    return CodecErrorMeta(true, name, "DecoderException: ${name ?: cur.diagnosticInfo.orEmpty()}")
+                }
+                is MediaCodec.CodecException -> {
+                    return CodecErrorMeta(
+                        true,
+                        activeVideoDecoderName.takeIf { it != "-" },
+                        "CodecException(recoverable=${cur.isRecoverable}, transient=${cur.isTransient})"
+                    )
+                }
+            }
+            cur = cur.cause
+            depth++
+        }
+        return CodecErrorMeta(false, null, "")
+    }
+
+    private fun isHardwareDecoderName(name: String): Boolean {
+        return EngineMediaCodecCatalog.isHardwareCodecName(name)
+    }
+
+    private fun snapBroadcastFps(rawFps: Float): Float {
+        if (rawFps <= 0f) return 0f
+        val standards = floatArrayOf(23.976f, 24f, 25f, 29.97f, 30f, 50f, 59.94f, 60f)
+        for (std in standards) {
+            if (abs(rawFps - std) <= 0.85f) return std
+        }
+        return rawFps.roundToInt().toFloat().coerceAtLeast(1f)
+    }
+
+    companion object {
+        private const val TAG = "WePlayerPlayback"
+        private const val MAX_AUTO_RECONNECT = 3
     }
 
     private fun resolveSegmentUrlForTeletext(streamUrl: String, headers: Map<String, String>): String {
@@ -1193,6 +2274,10 @@ class ManagedPlayerInstance(
             session.setCallback(
                 object : MediaSession.Callback() {
                     override fun onPlay() {
+                        if (_usingLibVlc.value) {
+                            if (!_isPlaying.value) libVlcAdapter?.togglePlayPause()
+                            return
+                        }
                         val player = _exoPlayer.value
                         if (player != null) {
                             player.play()
@@ -1204,6 +2289,10 @@ class ManagedPlayerInstance(
                     }
 
                     override fun onPause() {
+                        if (_usingLibVlc.value) {
+                            if (_isPlaying.value) libVlcAdapter?.togglePlayPause()
+                            return
+                        }
                         val player = _exoPlayer.value
                         if (player != null) {
                             player.pause()
@@ -1284,6 +2373,10 @@ class ManagedPlayerInstance(
     }
 
     fun togglePlayPause() {
+        if (_usingLibVlc.value) {
+            libVlcAdapter?.togglePlayPause()
+            return
+        }
         _exoPlayer.value?.let {
             if (it.isPlaying) it.pause() else it.play()
             return
@@ -1303,17 +2396,30 @@ class ManagedPlayerInstance(
 
     fun stopAndRelease() {
         loadJob?.cancel()
+        reconnectJob?.cancel()
+        watchdogJob?.cancel()
         telemetryJob?.cancel()
         teletextSnifferJob?.cancel()
+        teletextSnifferJob = null
+        teletextChunkChannel?.close()
+        teletextChunkChannel = null
+        teletextAutoSelectedTrack = false
         tsProbeJob?.cancel()
         releaseExoOnly()
+        releaseLibVlcOnly()
         releaseLegacyOnly()
         releaseMediaSession()
+        _usingLibVlc.value = false
+        _usingLegacyMediaPlayer.value = false
         _isPlaying.value = false
         _isBuffering.value = false
+        _reconnectAttempt.value = 0
+        _playbackStatus.value = StreamPlaybackStatus.IDLE
+        _statusDetail.value = ""
     }
 
     private fun releaseExoOnly() {
+        watchdogJob?.cancel()
         telemetryJob?.cancel()
         val oldPlayer = _exoPlayer.value
         _exoPlayer.value = null
@@ -1325,6 +2431,13 @@ class ManagedPlayerInstance(
                 oldPlayer.release()
             }
         }
+    }
+
+    private fun releaseLibVlcOnly() {
+        val adapter = libVlcAdapter
+        libVlcAdapter = null
+        _usingLibVlc.value = false
+        adapter?.stopAndRelease(detachViewOnly = true)
     }
 
     private fun releaseLegacyOnly() {

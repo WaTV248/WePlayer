@@ -14,7 +14,7 @@ data class VideoTrackInfo(
     val label: String
         get() {
             val res = if (width > 0 && height > 0) "${width} × ${height}" else "Video"
-            val br = if (bitrateBps > 0) String.format("%.2f Mbps", bitrateBps / 1_000_000f) else "Adaptive"
+            val br = if (bitrateBps > 0) "${(bitrateBps + 500) / 1000} kbps" else "Adaptive"
             val fpsText = if (frameRate > 0f) " • ${frameRate.toInt()}fps" else ""
             return "$res, $br$fpsText"
         }
@@ -52,6 +52,17 @@ data class SubtitleTrackInfo(
 
 data class StreamTechInfo(
     val activeDecoder: DecoderEngine = DecoderEngine.EXOPLAYER,
+    val useDeviceBuiltInHardware: Boolean = true,
+    val accelerationMode: DecoderAccelerationMode = DecoderAccelerationMode.AUTO,
+    val hardwareQualityMode: HardwareCodecQualityMode = HardwareCodecQualityMode.AUTO,
+    val amlogicCodecEnabled: Boolean = false,
+    val streamBufferSizeMode: StreamBufferSizeMode = StreamBufferSizeMode.DEFAULT,
+    val deinterlaceMode: DeinterlaceMode = DeinterlaceMode.AUTO,
+    val videoDecoderName: String = "-",
+    val isHardwareVideoDecoder: Boolean? = null,
+    val activeUserAgent: String = "",
+    val activeOrigin: String = "",
+    val activeReferer: String = "",
     val protocol: String = "-",
     val containerOrMime: String = "-",
     val videoCodec: String = "-",
@@ -71,6 +82,8 @@ data class StreamTechInfo(
     val drmScheme: String = "Bebas Enkripsi (FTA)",
     val droppedFrames: Int = 0,
     val bufferedMs: Long = 0L,
+    val bufferStateLabel: String = "Siap",
+    val decoderFallbackReason: String = "",
     val resolvedUrl: String = "",
 
     // 19 Video technical fields (Spec #8)
@@ -105,31 +118,47 @@ data class StreamTechInfo(
 ) {
     val resolutionBadge: String
         get() = when {
-            height >= 2160 -> "4K"
+            height >= 2160 || width >= 3840 -> "4K"
             height > 0 -> "${height}p"
             else -> "LIVE"
         }
 
+    val isInterlacedStream: Boolean
+        get() = scanType.contains("Interlaced", ignoreCase = true) ||
+            scanOrder.contains("Field", ignoreCase = true) ||
+            videoFormatSettings.contains("MBAFF", ignoreCase = true) ||
+            videoFormatSettings.contains("PAFF", ignoreCase = true)
+
+    val decoderAccelBadge: String
+        get() = when (isHardwareVideoDecoder) {
+            true -> if (accelerationMode == DecoderAccelerationMode.HARDWARE_PLUS) "HW+" else "HW"
+            false -> "SW"
+            null -> accelerationMode.shortLabel
+        }
+
+    val deinterlaceStatusLabel: String
+        get() = when (deinterlaceMode) {
+            DeinterlaceMode.ON -> "Aktif (SurfaceView HWC)"
+            DeinterlaceMode.OFF -> "Nonaktif (TextureView)"
+            DeinterlaceMode.AUTO -> if (isInterlacedStream) {
+                "Otomatis Aktif (Interlaced terdeteksi)"
+            } else {
+                "Otomatis (Siap via SurfaceView HWC)"
+            }
+        }
+
     val fpsBadge: String
-        get() = if (frameRate > 0f) "${frameRate.toInt()}" else ""
+        get() = when {
+            frameRate <= 0f -> ""
+            kotlin.math.abs(frameRate - frameRate.toInt()) < 0.08f -> "${frameRate.toInt()}"
+            else -> String.format(java.util.Locale.US, "%.2f", frameRate)
+        }
 
     val effectiveAudioBitrateBps: Int
-        get() = when {
-            audioBitrateBps > 0 -> audioBitrateBps
-            measuredStreamBitrateBps > 0 && width == 0 && (audioChannels > 0 || audioSampleRate > 0) -> measuredStreamBitrateBps
-            measuredStreamBitrateBps > 0 && (audioChannels > 0 || audioSampleRate > 0) ->
-                (measuredStreamBitrateBps * 0.08).toInt().coerceIn(64_000, 192_000)
-            else -> 0
-        }
+        get() = audioBitrateBps.coerceAtLeast(0)
 
     val effectiveVideoBitrateBps: Int
-        get() = when {
-            videoBitrateBps > 0 -> videoBitrateBps
-            measuredStreamBitrateBps > 0 && (width > 0 || height > 0) -> {
-                (measuredStreamBitrateBps - effectiveAudioBitrateBps).coerceAtLeast(0)
-            }
-            else -> 0
-        }
+        get() = videoBitrateBps.coerceAtLeast(0)
 
     val videoBitrateBadge: String
         get() = formatBitrateNumeric(effectiveVideoBitrateBps)
@@ -189,8 +218,8 @@ data class StreamTechInfo(
 
     private fun formatBitrateNumeric(bps: Int): String {
         return when {
-            bps >= 1_000_000 -> String.format("%.2f Mbps", bps / 1_000_000f)
-            bps > 0 -> "${bps / 1000} kbps"
+            bps >= 1000 -> "${(bps + 500) / 1000} kbps"
+            bps > 0 -> "1 kbps"
             else -> "0 kbps"
         }
     }

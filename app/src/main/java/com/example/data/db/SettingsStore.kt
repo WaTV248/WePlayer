@@ -7,16 +7,21 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppOrientationMode
 import com.example.data.model.AppSettings
 import com.example.data.model.AspectRatioMode
 import com.example.data.model.AudioChannelMode
 import com.example.data.model.ChannelSortMode
+import com.example.data.model.DecoderAccelerationMode
 import com.example.data.model.DecoderEngine
+import com.example.data.model.DeinterlaceMode
+import com.example.data.model.HardwareCodecQualityMode
 import com.example.data.model.RecordingStorageMode
 import com.example.data.model.RemoteAction
 import com.example.data.model.RemoteButtonMapping
+import com.example.data.model.StreamBufferSizeMode
 import com.example.data.model.VisualStylePreset
 import com.example.data.model.defaultRemoteMappings
 import kotlinx.coroutines.flow.Flow
@@ -35,10 +40,18 @@ class SettingsStore(private val context: Context) {
         val CHANNEL_SORT = stringPreferencesKey("channel_sort")
         val SHOW_CH_NUMBERS = booleanPreferencesKey("show_ch_numbers")
         val DEFAULT_DECODER = stringPreferencesKey("default_decoder")
+        val USE_DEVICE_HW = booleanPreferencesKey("use_device_built_in_hw")
+        val DECODER_ACCEL_MODE = stringPreferencesKey("decoder_accel_mode")
+        val HARDWARE_CODEC_QUALITY = stringPreferencesKey("hardware_codec_quality")
+        val AMLOGIC_CODEC_ENABLED = booleanPreferencesKey("amlogic_codec_enabled")
+        val STREAM_BUFFER_SIZE = stringPreferencesKey("stream_buffer_size")
+        val DEINTERLACE_MODE = stringPreferencesKey("deinterlace_mode")
+        val DISABLED_ENGINE_CODECS = stringSetPreferencesKey("disabled_engine_codecs")
         val DEFAULT_ASPECT = stringPreferencesKey("default_aspect")
         val DEFAULT_AUDIO_MODE = stringPreferencesKey("default_audio_mode")
         val PREFER_AD = booleanPreferencesKey("prefer_ad")
         val SHOW_TECH_BADGES = booleanPreferencesKey("show_tech_badges")
+        val SHOW_DEBUG_OVERLAY = booleanPreferencesKey("show_debug_overlay")
         val OSD_TIMEOUT_SEC = intPreferencesKey("osd_timeout_sec")
         val RECORDING_MODE = stringPreferencesKey("recording_mode")
         val INTERNAL_SAF_URI = stringPreferencesKey("internal_saf_uri")
@@ -69,10 +82,18 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.CHANNEL_SORT] = next.channelSortMode.id
             prefs[Keys.SHOW_CH_NUMBERS] = next.showChannelNumbers
             prefs[Keys.DEFAULT_DECODER] = next.defaultDecoder.id
+            prefs[Keys.USE_DEVICE_HW] = next.useDeviceBuiltInHardware
+            prefs[Keys.DECODER_ACCEL_MODE] = next.decoderAccelerationMode.id
+            prefs[Keys.HARDWARE_CODEC_QUALITY] = next.hardwareCodecQualityMode.id
+            prefs[Keys.AMLOGIC_CODEC_ENABLED] = next.amlogicCodecEnabled
+            prefs[Keys.STREAM_BUFFER_SIZE] = next.streamBufferSizeMode.id
+            prefs[Keys.DEINTERLACE_MODE] = next.deinterlaceMode.id
+            prefs[Keys.DISABLED_ENGINE_CODECS] = next.disabledEngineCodecs.map { it.lowercase() }.toSet()
             prefs[Keys.DEFAULT_ASPECT] = next.defaultAspectRatio.id
             prefs[Keys.DEFAULT_AUDIO_MODE] = next.defaultAudioChannelMode.id
             prefs[Keys.PREFER_AD] = next.preferAudioDescription
             prefs[Keys.SHOW_TECH_BADGES] = next.showTechBadgesInOsd
+            prefs[Keys.SHOW_DEBUG_OVERLAY] = next.showDebugOverlay
             prefs[Keys.OSD_TIMEOUT_SEC] = next.osdTimeoutSeconds
             prefs[Keys.RECORDING_MODE] = next.recordingStorageMode.id
             prefs[Keys.INTERNAL_SAF_URI] = next.internalSafTreeUri
@@ -106,6 +127,23 @@ class SettingsStore(private val context: Context) {
             defaultDecoder = DecoderEngine.entries.firstOrNull {
                 it.id == prefs[Keys.DEFAULT_DECODER]
             } ?: DecoderEngine.EXOPLAYER,
+            useDeviceBuiltInHardware = prefs[Keys.USE_DEVICE_HW] ?: true,
+            decoderAccelerationMode = DecoderAccelerationMode.entries.firstOrNull {
+                it.id == prefs[Keys.DECODER_ACCEL_MODE]
+            } ?: DecoderAccelerationMode.AUTO,
+            hardwareCodecQualityMode = HardwareCodecQualityMode.entries.firstOrNull {
+                it.id == prefs[Keys.HARDWARE_CODEC_QUALITY]
+            } ?: HardwareCodecQualityMode.AUTO,
+            amlogicCodecEnabled = prefs[Keys.AMLOGIC_CODEC_ENABLED] ?: false,
+            streamBufferSizeMode = StreamBufferSizeMode.entries.firstOrNull {
+                it.id == prefs[Keys.STREAM_BUFFER_SIZE]
+            } ?: StreamBufferSizeMode.DEFAULT,
+            deinterlaceMode = DeinterlaceMode.entries.firstOrNull {
+                it.id == prefs[Keys.DEINTERLACE_MODE]
+            } ?: DeinterlaceMode.AUTO,
+            disabledEngineCodecs = (prefs[Keys.DISABLED_ENGINE_CODECS] ?: emptySet())
+                .map { it.lowercase() }
+                .toSet(),
             defaultAspectRatio = AspectRatioMode.entries.firstOrNull {
                 it.id == prefs[Keys.DEFAULT_ASPECT]
             } ?: AspectRatioMode.FIT,
@@ -114,6 +152,7 @@ class SettingsStore(private val context: Context) {
             } ?: AudioChannelMode.STEREO,
             preferAudioDescription = prefs[Keys.PREFER_AD] ?: false,
             showTechBadgesInOsd = prefs[Keys.SHOW_TECH_BADGES] ?: true,
+            showDebugOverlay = prefs[Keys.SHOW_DEBUG_OVERLAY] ?: false,
             osdTimeoutSeconds = prefs[Keys.OSD_TIMEOUT_SEC] ?: 6,
             recordingStorageMode = RecordingStorageMode.entries.firstOrNull {
                 it.id == prefs[Keys.RECORDING_MODE]

@@ -27,7 +27,10 @@ data class ParsedTsElementaryMetadata(
     val hevcProfileIdc: Int? = null,
     val hevcLevelIdc: Int? = null,
     val bitDepthLuma: Int? = null,
-    val chromaFormatIdc: Int? = null
+    val chromaFormatIdc: Int? = null,
+    val videoFrameRateFps: Float? = null,
+    val videoContentBitrateBps: Int? = null,
+    val audioContentBitrateBps: Int? = null
 )
 
 object StreamMediaMetadataExtractor {
@@ -53,7 +56,13 @@ object StreamMediaMetadataExtractor {
         var audioIsOpusDesc = false
 
         var firstVideoPts90k: Long? = null
+        var lastVideoPts90k: Long? = null
+        var videoEsBytesAccumulated = 0L
+        var videoEsBytesAtLastPts = 0L
         var firstAudioPts90k: Long? = null
+        var lastAudioPts90k: Long? = null
+        var audioEsBytesAccumulated = 0L
+        var audioEsBytesAtLastPts = 0L
 
         var avcProfile: Int? = null
         var avcLevel: Int? = null
@@ -63,6 +72,7 @@ object StreamMediaMetadataExtractor {
         var chromaIdc: Int? = null
         var scanType: String? = null
         var scanOrder: String? = null
+        var videoFps: Float? = null
 
         var mpegVer: String? = null
         var mpegLayer: String? = null
@@ -70,6 +80,7 @@ object StreamMediaMetadataExtractor {
         var latmDetected = false
         var audioFrameRateFps: Float? = null
         var audioBitrateMode: String? = null
+        var parsedMpegAudioBitrateBps: Int? = null
 
         var offset = syncOffset
         while (offset + 188 <= bytes.size) {
@@ -175,15 +186,27 @@ object StreamMediaMetadataExtractor {
                     }
                 }
             } else if (pid == videoPid && videoPid != null) {
-                if (pusi && payloadStart + 14 <= pktEnd &&
+                if (pusi && payloadStart + 9 <= pktEnd &&
                     bytes[payloadStart] == 0x00.toByte() &&
                     bytes[payloadStart + 1] == 0x00.toByte() &&
                     bytes[payloadStart + 2] == 0x01.toByte()
                 ) {
                     val pts = parsePesPts(bytes, payloadStart, pktEnd)
-                    if (firstVideoPts90k == null && pts != null) firstVideoPts90k = pts
                     val hdrLen = bytes[payloadStart + 8].toInt() and 0xFF
                     val esStart = payloadStart + 9 + hdrLen
+                    if (pts != null) {
+                        if (firstVideoPts90k == null) {
+                            firstVideoPts90k = pts
+                            videoEsBytesAccumulated = 0L
+                            videoEsBytesAtLastPts = 0L
+                        } else if (pts > firstVideoPts90k && (pts - firstVideoPts90k) <= 2_700_000L) {
+                            lastVideoPts90k = pts
+                            videoEsBytesAtLastPts = videoEsBytesAccumulated
+                        }
+                    }
+                    if (esStart < pktEnd && firstVideoPts90k != null) {
+                        videoEsBytesAccumulated += (pktEnd - esStart).toLong()
+                    }
                     if (esStart + 6 < pktEnd) {
                         if (videoStreamType == 0x1B && avcProfile == null) {
                             // Search NAL 7 (SPS)
@@ -208,33 +231,52 @@ object StreamMediaMetadataExtractor {
                                     }
                                 }
                             }
-                        } else if ((videoStreamType == 0x01 || videoStreamType == 0x02) && scanType == null) {
+                        } else if ((videoStreamType == 0x01 || videoStreamType == 0x02)) {
                             for (i in esStart until pktEnd - 5) {
-                                if (bytes[i] == 0x00.toByte() && bytes[i + 1] == 0x00.toByte() && bytes[i + 2] == 0x01.toByte() &&
-                                    (bytes[i + 3].toInt() and 0xFF) == 0xB5 &&
-                                    ((bytes[i + 4].toInt() and 0xF0) ushr 4) == 1
-                                ) {
-                                    val progressiveSeq = ((bytes[i + 5].toInt() and 0x08) != 0)
-                                    scanType = if (progressiveSeq) "Progresif (Progressive)" else "Interlaced"
-                                    scanOrder = if (progressiveSeq) "Progresif" else "Top Field First"
-                                    chromaIdc = (bytes[i + 5].toInt() ushr 1) and 0x03
-                                    bitDepthLuma = 8
-                                    break
+                                if (bytes[i] == 0x00.toByte() && bytes[i + 1] == 0x00.toByte() && bytes[i + 2] == 0x01.toByte()) {
+                                    val startCode = bytes[i + 3].toInt() and 0xFF
+                                    if (startCode == 0xB3 && videoFps == null && i + 7 < pktEnd) {
+                                        val fpsCode = bytes[i + 7].toInt() and 0x0F
+                                        videoFps = mpeg2FrameRate(fpsCode)
+                                    } else if (startCode == 0xB5 &&
+                                        scanType == null &&
+                                        ((bytes[i + 4].toInt() and 0xF0) ushr 4) == 1
+                                    ) {
+                                        val progressiveSeq = ((bytes[i + 5].toInt() and 0x08) != 0)
+                                        scanType = if (progressiveSeq) "Progresif (Progressive)" else "Interlaced"
+                                        scanOrder = if (progressiveSeq) "Progresif" else "Top Field First"
+                                        chromaIdc = (bytes[i + 5].toInt() ushr 1) and 0x03
+                                        bitDepthLuma = 8
+                                    }
                                 }
                             }
                         }
                     }
+                } else if (!pusi && firstVideoPts90k != null && payloadStart < pktEnd) {
+                    videoEsBytesAccumulated += (pktEnd - payloadStart).toLong()
                 }
             } else if (pid == audioPid && audioPid != null) {
-                if (pusi && payloadStart + 14 <= pktEnd &&
+                if (pusi && payloadStart + 9 <= pktEnd &&
                     bytes[payloadStart] == 0x00.toByte() &&
                     bytes[payloadStart + 1] == 0x00.toByte() &&
                     bytes[payloadStart + 2] == 0x01.toByte()
                 ) {
                     val pts = parsePesPts(bytes, payloadStart, pktEnd)
-                    if (firstAudioPts90k == null && pts != null) firstAudioPts90k = pts
                     val hdrLen = bytes[payloadStart + 8].toInt() and 0xFF
                     val esStart = payloadStart + 9 + hdrLen
+                    if (pts != null) {
+                        if (firstAudioPts90k == null) {
+                            firstAudioPts90k = pts
+                            audioEsBytesAccumulated = 0L
+                            audioEsBytesAtLastPts = 0L
+                        } else if (pts > firstAudioPts90k && (pts - firstAudioPts90k) <= 2_700_000L) {
+                            lastAudioPts90k = pts
+                            audioEsBytesAtLastPts = audioEsBytesAccumulated
+                        }
+                    }
+                    if (esStart < pktEnd && firstAudioPts90k != null) {
+                        audioEsBytesAccumulated += (pktEnd - esStart).toLong()
+                    }
                     if (esStart + 4 <= pktEnd) {
                         val b0 = bytes[esStart].toInt() and 0xFF
                         val b1 = bytes[esStart + 1].toInt() and 0xFF
@@ -262,6 +304,10 @@ object StreamMediaMetadataExtractor {
                                     1 -> "Layer III (MP3)"
                                     else -> "Audio"
                                 }
+                                val brIdx = (b2 ushr 4) and 0x0F
+                                if (parsedMpegAudioBitrateBps == null) {
+                                    parsedMpegAudioBitrateBps = mpegAudioBitrateKbps(verBits, layerBits, brIdx)?.times(1000)
+                                }
                                 val srBits = (b2 ushr 2) and 0x03
                                 val sr = mpegSampleRate(verBits, srBits)
                                 if (sr > 0) {
@@ -278,6 +324,8 @@ object StreamMediaMetadataExtractor {
                             audioBitrateMode = "CBR"
                         }
                     }
+                } else if (!pusi && firstAudioPts90k != null && payloadStart < pktEnd) {
+                    audioEsBytesAccumulated += (pktEnd - payloadStart).toLong()
                 }
             }
 
@@ -286,6 +334,23 @@ object StreamMediaMetadataExtractor {
 
         val delayMs = if (firstVideoPts90k != null && firstAudioPts90k != null) {
             (firstAudioPts90k - firstVideoPts90k) / 90L
+        } else null
+
+        // Content Bitrate = Video/Audio Elementary Stream payload bytes divided by PTS timeline duration
+        val videoContentBitrateBps = if (firstVideoPts90k != null && lastVideoPts90k != null && videoEsBytesAtLastPts > 0L) {
+            val deltaPts90k = lastVideoPts90k - firstVideoPts90k
+            if (deltaPts90k >= 18_000L) {
+                ((videoEsBytesAtLastPts * 8L * 90_000L) / deltaPts90k).toInt().takeIf { it in 50_000..120_000_000 }
+            } else null
+        } else null
+
+        val audioContentBitrateBps = parsedMpegAudioBitrateBps ?: if (
+            firstAudioPts90k != null && lastAudioPts90k != null && audioEsBytesAtLastPts > 0L
+        ) {
+            val deltaPts90k = lastAudioPts90k - firstAudioPts90k
+            if (deltaPts90k >= 18_000L) {
+                ((audioEsBytesAtLastPts * 8L * 90_000L) / deltaPts90k).toInt().takeIf { it in 16_000..2_000_000 }
+            } else null
         } else null
 
         val muxMode = when {
@@ -317,8 +382,34 @@ object StreamMediaMetadataExtractor {
             hevcProfileIdc = hevcProfile,
             hevcLevelIdc = hevcLevel,
             bitDepthLuma = bitDepthLuma,
-            chromaFormatIdc = chromaIdc
+            chromaFormatIdc = chromaIdc,
+            videoFrameRateFps = videoFps,
+            videoContentBitrateBps = videoContentBitrateBps,
+            audioContentBitrateBps = audioContentBitrateBps
         )
+    }
+
+    private fun mpegAudioBitrateKbps(verBits: Int, layerBits: Int, brIdx: Int): Int? {
+        if (brIdx <= 0 || brIdx >= 15) return null
+        return when {
+            verBits == 3 && layerBits == 2 -> intArrayOf(0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384)[brIdx]
+            verBits == 3 && layerBits == 1 -> intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)[brIdx]
+            verBits == 3 && layerBits == 3 -> intArrayOf(0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448)[brIdx]
+            layerBits == 2 || layerBits == 1 -> intArrayOf(0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)[brIdx]
+            else -> null
+        }
+    }
+
+    private fun mpeg2FrameRate(code: Int): Float? = when (code) {
+        1 -> 23.976f
+        2 -> 24.0f
+        3 -> 25.0f
+        4 -> 29.97f
+        5 -> 30.0f
+        6 -> 50.0f
+        7 -> 59.94f
+        8 -> 60.0f
+        else -> null
     }
 
     private fun parsePesPts(bytes: ByteArray, pesStart: Int, limit: Int): Long? {

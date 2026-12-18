@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircleOutline
@@ -45,6 +47,7 @@ import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -114,10 +117,26 @@ fun LiveChannelsScreen(
     var inspectedChannelId by remember(isRadioScreen) {
         mutableStateOf(selectedChannel?.takeIf { it.isRadio == isRadioScreen }?.id)
     }
+    LaunchedEffect(selectedChannel?.id, isRadioScreen) {
+        val scopedSelected = selectedChannel?.takeIf { it.isRadio == isRadioScreen }
+        if (scopedSelected != null) {
+            inspectedChannelId = scopedSelected.id
+        }
+    }
     val inspectedChannel = remember(visibleChannels, inspectedChannelId, selectedChannel) {
         visibleChannels.firstOrNull { it.id == inspectedChannelId }
             ?: selectedChannel?.takeIf { it.isRadio == isRadioScreen }
             ?: visibleChannels.firstOrNull()
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(selectedChannel?.id, selectedCategory, isRadioScreen, visibleChannels.size) {
+        val targetId = selectedChannel?.takeIf { it.isRadio == isRadioScreen }?.id ?: inspectedChannelId
+        if (!targetId.isNullOrBlank()) {
+            val idx = visibleChannels.indexOfFirst { it.id == targetId }
+            if (idx >= 0) {
+                listState.scrollToItem(idx)
+            }
+        }
     }
 
     if (scopedChannels.isEmpty()) {
@@ -190,6 +209,7 @@ fun LiveChannelsScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     ChannelListColumn(
+                        listState = listState,
                         channels = visibleChannels,
                         providerNames = providerNames,
                         activeChannelId = inspectedChannel?.id,
@@ -246,6 +266,7 @@ fun LiveChannelsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 ChannelListColumn(
+                    listState = listState,
                     channels = visibleChannels,
                     providerNames = providerNames,
                     activeChannelId = inspectedChannel?.id,
@@ -296,6 +317,7 @@ private fun CategoryFilterStrip(
 
 @Composable
 private fun ChannelListColumn(
+    listState: LazyListState,
     channels: List<Channel>,
     providerNames: Map<Long, String>,
     activeChannelId: String?,
@@ -306,6 +328,7 @@ private fun ChannelListColumn(
     onChannelClick: (Channel) -> Unit
 ) {
     LazyColumn(
+        state = listState,
         verticalArrangement = Arrangement.spacedBy(2.dp),
         contentPadding = PaddingValues(bottom = 16.dp),
         modifier = Modifier.fillMaxSize()
@@ -368,7 +391,7 @@ private fun ChannelListColumn(
                                 }
                             }
                             Text(
-                                text = currentProg?.title ?: "Siaran Langsung • ${channel.groupTitle}",
+                                text = currentProg?.title ?: "Tidak Ada Informasi",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = TextPrimary,
                                 maxLines = 1,
@@ -478,7 +501,7 @@ private fun ChannelScheduleSummaryPane(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = currentProgram?.title ?: "Siaran Langsung",
+                        text = currentProgram?.title ?: "Tidak Ada Informasi",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary,
                         maxLines = 2,
@@ -547,7 +570,7 @@ private fun ChannelScheduleSummaryPane(
                     .background(SlateSurfaceElevated.copy(alpha = 0.35f), RoundedCornerShape(8.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                Text("Belum ada data jadwal program", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+                Text("Tidak Ada Informasi", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
             }
         } else {
             LazyColumn(

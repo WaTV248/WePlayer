@@ -9,8 +9,150 @@ enum class DecoderEngine(
     MEDIACODEC("mediacodec", "MediaCodec", "Dekoder perangkat keras langsung Android"),
     FFMPEG("ffmpeg", "FFMpeg", "Dekoder lunak lintas format & PCM audio"),
     OPENMAX("openmax", "OpenMax", "Prioritas codec OMX perangkat keras TV"),
+    LIBVLC("libvlc", "LibVLC", "Mesin codec VLC native (MPEG-TS / HEVC / HW & Deinterlace)"),
     MEDIA_PLAYER("mediaplayer", "MediaPlayer", "Pemutar sistem Android standar"),
     MEDIA_PLAYER_PLUS("mediaplayer_plus", "MediaPlayer+", "MediaPlayer dengan resolver PHP & buffer")
+}
+
+enum class DecoderAccelerationMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    AUTO(
+        id = "auto",
+        label = "Otomatis (Utamakan Hardware / HW+)",
+        shortLabel = "AUTO HW",
+        subtitle = "Utamakan dekoder hardware native AVC/HEVC/MPEG-2 dengan fallback aman ke software"
+    ),
+    HARDWARE_PLUS(
+        id = "hardware_plus",
+        label = "Hardware+ (Async MediaCodec + High-Throughput)",
+        shortLabel = "HW+",
+        subtitle = "Akselerasi perangkat keras penuh + antrean asinkron zero-copy untuk 1080p/4K minim frame drop"
+    ),
+    HARDWARE(
+        id = "hardware",
+        label = "Hardware (MediaCodec Standar)",
+        shortLabel = "HW",
+        subtitle = "EXTENSION_RENDERER_MODE_OFF • Akselerasi perangkat keras native AVC/H.264, HEVC, MPEG-2"
+    ),
+    SOFTWARE(
+        id = "software",
+        label = "Software (Dekoder Lunak)",
+        shortLabel = "SW",
+        subtitle = "EXTENSION_RENDERER_MODE_PREFER • Dekoder software hanya jika codec hardware bermasalah"
+    )
+}
+
+enum class HardwareCodecQualityMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    AUTO(
+        id = "auto",
+        label = "Otomatis",
+        shortLabel = "Otomatis",
+        subtitle = "Seimbangkan kapabilitas hardware perangkat dan kelancaran adaptasi resolusi HD–4K"
+    ),
+    COMPATIBILITY(
+        id = "compatibility",
+        label = "Mode Kompatibilitas",
+        shortLabel = "Kompatibel",
+        subtitle = "Profil konservatif yang stabil untuk chip TV Box / ponsel lama agar mencegah macet"
+    ),
+    BEST_MATCH(
+        id = "best_match",
+        label = "Match Terbaik",
+        shortLabel = "Match Terbaik",
+        subtitle = "Cocokkan langsung dekoder hardware & profil resolusi tertinggi hingga 1080p/4K"
+    )
+}
+
+enum class StreamBufferSizeMode(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val minBufferMs: Int,
+    val maxBufferMs: Int,
+    val playbackMs: Int,
+    val rebufferMs: Int,
+    val liveTargetOffsetMs: Long,
+    val liveMaxOffsetMs: Long
+) {
+    NONE(
+        id = "none",
+        label = "Tidak Ada",
+        subtitle = "Latensi rendah 3–12 dtk untuk LAN/Wi-Fi lokal cepat tanpa mudah stall",
+        minBufferMs = 3_000,
+        maxBufferMs = 12_000,
+        playbackMs = 1_000,
+        rebufferMs = 2_000,
+        liveTargetOffsetMs = 2_500L,
+        liveMaxOffsetMs = 8_000L
+    ),
+    DEFAULT(
+        id = "default",
+        label = "Default",
+        subtitle = "Seimbang 15–50 dtk untuk live HLS/M3U8 & MPEG-TS minim stall",
+        minBufferMs = 15_000,
+        maxBufferMs = 50_000,
+        playbackMs = 2_000,
+        rebufferMs = 3_500,
+        liveTargetOffsetMs = 5_000L,
+        liveMaxOffsetMs = 18_000L
+    ),
+    INCREASED(
+        id = "increased",
+        label = "Peningkatan Ukuran Buffer",
+        subtitle = "Buffer ekstra 25–80 dtk untuk meredam jitter jaringan pada siaran 1080p/4K",
+        minBufferMs = 25_000,
+        maxBufferMs = 80_000,
+        playbackMs = 3_000,
+        rebufferMs = 5_500,
+        liveTargetOffsetMs = 6_500L,
+        liveMaxOffsetMs = 22_000L
+    ),
+    LARGE(
+        id = "large",
+        label = "Ukuran Buffer yang besar",
+        subtitle = "Buffer sangat besar 40–120 dtk untuk streaming 4K bitrate tinggi / jaringan fluktuatif",
+        minBufferMs = 40_000,
+        maxBufferMs = 120_000,
+        playbackMs = 4_500,
+        rebufferMs = 8_000,
+        liveTargetOffsetMs = 8_500L,
+        liveMaxOffsetMs = 30_000L
+    )
+}
+
+enum class DeinterlaceMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    AUTO(
+        id = "auto",
+        label = "Otomatis (Rekomendasi)",
+        shortLabel = "DI Auto",
+        subtitle = "Gunakan SurfaceView HWC + sinkronisasi frame rate saat siaran interlaced (1080i/576i)"
+    ),
+    ON(
+        id = "on",
+        label = "Aktif (Paksa SurfaceView / HWC)",
+        shortLabel = "DI Aktif",
+        subtitle = "Selalu aktifkan SurfaceView hardware overlay & penyesuaian frame rate untuk MPEG-TS"
+    ),
+    OFF(
+        id = "off",
+        label = "Nonaktif (TextureView Progresif)",
+        shortLabel = "DI Off",
+        subtitle = "Gunakan TextureView standar tanpa deinterlacing compositor"
+    )
 }
 
 enum class AspectRatioMode(

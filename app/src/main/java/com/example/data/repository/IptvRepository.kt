@@ -252,7 +252,8 @@ class IptvRepository(
     private fun executeGetWithFallback(
         url: String,
         preferredUa: String = "",
-        preferredReferer: String = ""
+        preferredReferer: String = "",
+        preferredOrigin: String = ""
     ): okhttp3.Response {
         val uaCandidates = listOfNotNull(
             preferredUa.takeIf { it.isNotBlank() },
@@ -269,6 +270,9 @@ class IptvRepository(
                 .get()
             if (preferredReferer.isNotBlank()) {
                 reqBuilder.header("Referer", preferredReferer)
+            }
+            if (preferredOrigin.isNotBlank()) {
+                reqBuilder.header("Origin", preferredOrigin)
             }
             val resp = okHttpClient.newCall(reqBuilder.build()).execute()
             if (resp.isSuccessful || resp.code !in setOf(400, 401, 403, 406) || idx == uaCandidates.lastIndex) {
@@ -289,10 +293,11 @@ class IptvRepository(
         outEpgUrls: MutableSet<String>,
         defaultGroupTitle: String = "",
         userAgent: String = "",
-        referer: String = ""
+        referer: String = "",
+        origin: String = ""
     ) {
         if (depth > 4 || !visited.add(url)) return
-        executeGetWithFallback(url, userAgent, referer).use { resp ->
+        executeGetWithFallback(url, userAgent, referer, origin).use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code} saat memuat playlist")
             val finalUrl = resp.request.url.toString()
             val bodyBytes = resp.body?.bytes() ?: error("Playlist kosong")
@@ -337,7 +342,8 @@ class IptvRepository(
                     outEpgUrls = outEpgUrls,
                     defaultGroupTitle = ref.groupTitle,
                     userAgent = ref.userAgent,
-                    referer = ref.referer
+                    referer = ref.referer,
+                    origin = ref.origin
                 )
             }
         }

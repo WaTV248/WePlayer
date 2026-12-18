@@ -2,8 +2,10 @@ package com.example.ui
 
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaCodecList
 import android.net.Uri
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.db.AppDatabase
@@ -14,15 +16,23 @@ import com.example.data.model.AudioChannelMode
 import com.example.data.model.BlindSearchCandidate
 import com.example.data.model.Channel
 import com.example.data.model.ChannelSortMode
+import com.example.data.model.DecoderAccelerationMode
 import com.example.data.model.DecoderEngine
+import com.example.data.model.DeinterlaceMode
 import com.example.data.model.EpgProgram
+import com.example.data.model.HardwareCodecQualityMode
 import com.example.data.model.Provider
 import com.example.data.model.RecordingItem
 import com.example.data.model.RecordingStorageMode
+import com.example.data.model.StreamBufferSizeMode
 import com.example.data.parser.BlindSearchMode
+import com.example.data.parser.M3uParser
 import com.example.data.repository.IptvRepository
+import com.example.player.EngineCodecCatalogSnapshot
+import com.example.player.EngineMediaCodecCatalog
 import com.example.player.ManagedPlayerInstance
 import com.example.player.StreamRecorder
+import com.example.player.StreamResolver
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,6 +79,14 @@ data class BlindSearchUiState(
     val currentUrl: String = "",
     val results: List<BlindSearchCandidate> = emptyList(),
     val error: String? = null
+)
+
+data class ExternalPlayerTarget(
+    val id: String,
+    val label: String,
+    val packageName: String?,
+    val isInstalled: Boolean,
+    val description: String
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -178,6 +196,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _activeAspectRatio.value = cfg.defaultAspectRatio
                 _activeDecoder.value = cfg.defaultDecoder
                 mainPlayer.setAudioChannelMode(cfg.defaultAudioChannelMode)
+                mainPlayer.updateVideoProcessingSettings(
+                    accelerationMode = cfg.decoderAccelerationMode,
+                    deinterlaceMode = cfg.deinterlaceMode,
+                    qualityMode = cfg.hardwareCodecQualityMode,
+                    amlogicEnabled = cfg.amlogicCodecEnabled,
+                    bufferSizeMode = cfg.streamBufferSizeMode,
+                    useDeviceBuiltInHardware = cfg.useDeviceBuiltInHardware,
+                    disabledEngineCodecs = cfg.disabledEngineCodecs,
+                    reloadIfActive = true
+                )
+                multiPlayers.forEach { mp ->
+                    mp.updateVideoProcessingSettings(
+                        accelerationMode = cfg.decoderAccelerationMode,
+                        deinterlaceMode = DeinterlaceMode.OFF,
+                        qualityMode = cfg.hardwareCodecQualityMode,
+                        amlogicEnabled = cfg.amlogicCodecEnabled,
+                        bufferSizeMode = cfg.streamBufferSizeMode,
+                        useDeviceBuiltInHardware = cfg.useDeviceBuiltInHardware,
+                        disabledEngineCodecs = cfg.disabledEngineCodecs,
+                        reloadIfActive = false
+                    )
+                }
                 repository.setAllowInvalidSsl(cfg.allowInvalidSsl)
                 mainPlayer.setMediaSessionEnabled(cfg.mediaSessionEnabled)
             }
@@ -284,7 +324,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _multiSlots.value.forEach { slot ->
                     val ch = slot.channel
                     if (ch != null && multiPlayers[slot.slotIndex].exoPlayer.value == null &&
-                        !multiPlayers[slot.slotIndex].usingLegacyMediaPlayer.value
+                        !multiPlayers[slot.slotIndex].usingLegacyMediaPlayer.value &&
+                        !multiPlayers[slot.slotIndex].usingLibVlc.value
                     ) {
                         multiPlayers[slot.slotIndex].playChannel(
                             channel = ch,
@@ -329,9 +370,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun chStep(delta: Int) {
-        val list = allChannels.value
+        val cur = _selectedChannel.value
+        val list = if (cur != null) {
+            allChannels.value.filter { it.isRadio == cur.isRadio }
+        } else {
+            allChannels.value
+        }
         if (list.isEmpty()) return
-        val curIdx = _selectedChannel.value?.let { cur -> list.indexOfFirst { it.id == cur.id } } ?: -1
+        val curIdx = cur?.let { c -> list.indexOfFirst { it.id == c.id } } ?: -1
         val nextIdx = if (curIdx < 0) 0 else (curIdx + delta + list.size) % list.size
         val target = list[nextIdx]
         val shouldFullscreen = _currentDestination.value == AppDestination.FULLSCREEN_PLAYER
@@ -427,7 +473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (goFullscreen) {
             navigateTo(AppDestination.FULLSCREEN_PLAYER)
         }
-        if (!sameChannel || (mainPlayer.exoPlayer.value == null && !mainPlayer.usingLegacyMediaPlayer.value)) {
+        if (!sameChannel || (mainPlayer.exoPlayer.value == null && !mainPlayer.usingLegacyMediaPlayer.value && !mainPlayer.usingLibVlc.value)) {
             mainPlayer.playChannel(
                 channel = channel,
                 decoder = decoderToUse,
@@ -454,22 +500,133 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAspectRatio(mode: AspectRatioMode) {
         _activeAspectRatio.value = mode
+        mainPlayer.updateAspectRatio(mode)
     }
 
     fun setAudioChannelMode(mode: AudioChannelMode) {
         mainPlayer.setAudioChannelMode(mode)
     }
 
-    fun openExternalPlayer() {
-        val ch = _selectedChannel.value ?: return
+    fun setDecoderAccelerationMode(mode: DecoderAccelerationMode) {
+        updateSettings { it.copy(decoderAccelerationMode = mode) }
+        postBanner("Mode akselerasi: ${mode.label}")
+    }
+
+    fun setDeinterlaceMode(mode: DeinterlaceMode) {
+        updateSettings { it.copy(deinterlaceMode = mode) }
+        postBanner("Deinterlacing: ${mode.label}")
+    }
+
+    fun setHardwareCodecQualityMode(mode: HardwareCodecQualityMode) {
+        updateSettings { it.copy(hardwareCodecQualityMode = mode) }
+        postBanner("Kualitas Codec Hardware: ${mode.label}")
+    }
+
+    fun setAmlogicCodecEnabled(enabled: Boolean) {
+        updateSettings { it.copy(amlogicCodecEnabled = enabled) }
+        postBanner(if (enabled) "Dekoder AmLogic diaktifkan" else "Dekoder AmLogic dinonaktifkan")
+    }
+
+    fun setStreamBufferSizeMode(mode: StreamBufferSizeMode) {
+        updateSettings { it.copy(streamBufferSizeMode = mode) }
+        postBanner("Ukuran Buffer Siaran: ${mode.label}")
+    }
+
+    fun setUseDeviceBuiltInHardware(enabled: Boolean) {
+        updateSettings { it.copy(useDeviceBuiltInHardware = enabled) }
+        postBanner(
+            if (enabled) "Perangkat Keras Bawaan Perangkat diaktifkan"
+            else "Perangkat Keras Bawaan Perangkat dinonaktifkan"
+        )
+    }
+
+    fun setShowDebugOverlay(enabled: Boolean) {
+        updateSettings { it.copy(showDebugOverlay = enabled) }
+        postBanner(
+            if (enabled) "Overlay debug pemutar diaktifkan"
+            else "Overlay debug pemutar dinonaktifkan"
+        )
+    }
+
+    fun setEngineCodecEnabled(codecName: String, enabled: Boolean) {
+        updateSettings { cfg ->
+            val updated = if (enabled) {
+                cfg.disabledEngineCodecs - codecName
+            } else {
+                cfg.disabledEngineCodecs + codecName
+            }
+            cfg.copy(disabledEngineCodecs = updated)
+        }
+    }
+
+    fun enableAllEngineCodecs() {
+        updateSettings { it.copy(disabledEngineCodecs = emptySet()) }
+        postBanner("Semua 45 MediaCodec diaktifkan kembali")
+    }
+
+    fun queryInstalledExternalPlayers(): List<ExternalPlayerTarget> {
+        val pm = getApplication<Application>().packageManager
+        fun isPkgInstalled(pkg: String): Boolean = runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(pkg, 0)
+            }
+            true
+        }.getOrDefault(false)
+
+        val candidates = listOf(
+            Triple("kodi", "Kodi Media Center", "org.xbmc.kodi" to "Pemutar HTPC + PVR & Deinterlacing HW/SW penuh"),
+            Triple("vlc", "VLC for Android", "org.videolan.vlc" to "LibVLC dengan deinterlacing Yadif/Bob & MPEG-TS"),
+            Triple("mpv", "mpv-android", "is.xyz.mpv" to "FFmpeg + GPU shader deinterlacing & latensi rendah"),
+            Triple("mx_pro", "MX Player Pro", "com.mxtech.videoplayer.pro" to "Dekoder HW/HW+/SW Android"),
+            Triple("mx_free", "MX Player", "com.mxtech.videoplayer.ad" to "Dekoder HW/HW+/SW Android")
+        )
+        return candidates.map { (id, name, pkgDesc) ->
+            ExternalPlayerTarget(
+                id = id,
+                label = name,
+                packageName = pkgDesc.first,
+                isInstalled = isPkgInstalled(pkgDesc.first),
+                description = pkgDesc.second
+            )
+        } + ExternalPlayerTarget(
+            id = "system",
+            label = "Pemutar Video Sistem Lainnya",
+            packageName = null,
+            isInstalled = true,
+            description = "Pilih aplikasi pemutar video lain yang terpasang di perangkat"
+        )
+    }
+
+    fun openExternalPlayer(targetPackage: String? = null, targetLabel: String? = null) {
+        val ch = _selectedChannel.value
+        val rec = _playingRecording.value
+        val rawUrl = ch?.streamUrl ?: rec?.filePathOrUri ?: return
+        val title = ch?.name ?: rec?.channelName ?: "WePlayer Stream"
+        val isRadio = ch?.isRadio == true
+        val headers = if (ch != null) StreamResolver.buildHeaders(ch, rawUrl) else emptyMap()
+        val ua = headers["User-Agent"] ?: StreamResolver.DEFAULT_BROWSER_UA
+
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(ch.streamUrl), if (ch.isRadio) "audio/*" else "video/*")
+            setDataAndType(Uri.parse(rawUrl), if (isRadio) "audio/*" else "video/*")
+            putExtra("title", title)
+            putExtra("http-user-agent", ua)
+            if (headers.isNotEmpty()) {
+                val flat = headers.entries.flatMap { listOf(it.key, it.value) }.toTypedArray()
+                putExtra("headers", flat)
+            }
+            if (!targetPackage.isNullOrBlank()) {
+                setPackage(targetPackage)
+            }
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching {
             getApplication<Application>().startActivity(intent)
         }.onFailure {
-            postBanner("Tidak ada pemutar eksternal yang mendukung stream ini")
+            val appName = targetLabel ?: "Pemutar eksternal"
+            postBanner("$appName belum terpasang atau tidak mendukung stream ini")
         }
     }
 
@@ -783,6 +940,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         postBanner("Folder penyimpanan eksternal (SD Card) diatur")
     }
 
+    fun queryEngineCodecCatalog(
+        disabledCodecs: Set<String> = settings.value.disabledEngineCodecs
+    ): EngineCodecCatalogSnapshot {
+        val deviceDecoderNames = runCatching {
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                .filter { !it.isEncoder }
+                .map { it.name }
+                .toSet()
+        }.getOrDefault(emptySet())
+        return EngineMediaCodecCatalog.buildSnapshot(deviceDecoderNames, disabledCodecs)
+    }
+
     fun queryDeviceCodecs(): List<String> {
         return runCatching {
             MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
@@ -792,7 +961,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "$prefix ${info.name}"
                 }
                 .distinct()
-                .take(18)
         }.getOrDefault(emptyList())
     }
 
@@ -868,11 +1036,19 @@ fun sortAndNumberChannelsByPlaylist(
                 nextStart + idx
             }
             running = assigned + 1
+            val effectiveIsRadio = ch.isRadio || M3uParser.isLikelyRadioHeuristic(ch.name, ch.groupTitle, ch.streamUrl)
             result.add(
-                if (assigned == ch.channelNumber && ch.channelNumberRaw == assigned.toString()) {
+                if (assigned == ch.channelNumber &&
+                    ch.channelNumberRaw == assigned.toString() &&
+                    effectiveIsRadio == ch.isRadio
+                ) {
                     ch
                 } else {
-                    ch.copy(channelNumber = assigned, channelNumberRaw = assigned.toString())
+                    ch.copy(
+                        channelNumber = assigned,
+                        channelNumberRaw = assigned.toString(),
+                        isRadio = effectiveIsRadio
+                    )
                 }
             )
         }

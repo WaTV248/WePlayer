@@ -93,6 +93,9 @@ class EbuTeletextParser {
     fun feedTsBytes(chunk: ByteArray): Map<Int, TeletextPage> {
         if (chunk.isEmpty()) return decodedPages.toMap()
 
+        if (tsRemainder.size() > 376) {
+            tsRemainder.reset()
+        }
         val combined = if (tsRemainder.size() > 0) {
             val prev = tsRemainder.toByteArray()
             tsRemainder.reset()
@@ -116,8 +119,9 @@ class EbuTeletextParser {
             idx += 188
         }
 
-        if (idx < combined.size) {
-            tsRemainder.write(combined, idx, combined.size - idx)
+        val leftover = (combined.size - idx).coerceIn(0, 187)
+        if (leftover > 0 && idx >= 0 && idx + leftover <= combined.size) {
+            tsRemainder.write(combined, idx, leftover)
         }
         return decodedPages.toMap()
     }
@@ -169,6 +173,9 @@ class EbuTeletextParser {
                 (packet[payloadOffset + 2].toInt() and 0xFF) == 0x01 &&
                 (packet[payloadOffset + 3].toInt() and 0xFF) == 0xBD
             ) {
+                if (pesBuffers.size >= 16 && !pesBuffers.containsKey(pid)) {
+                    pesBuffers.clear()
+                }
                 val buf = pesBuffers.getOrPut(pid) { ByteArrayOutputStream(2048) }
                 buf.write(packet, payloadOffset, payloadEnd - payloadOffset)
             }
@@ -314,6 +321,10 @@ class EbuTeletextParser {
                 rowNumber = rowIdx,
                 spans = listOf(TeletextSpan(" ".repeat(40)))
             )
+        }
+        if (decodedPages.size > 64 && !decodedPages.containsKey(pageNum)) {
+            val oldestKey = decodedPages.entries.minByOrNull { it.value.updatedAtMs }?.key
+            if (oldestKey != null) decodedPages.remove(oldestKey)
         }
         decodedPages[pageNum] = TeletextPage(
             pageNumber = pageNum,

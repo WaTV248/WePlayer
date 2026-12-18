@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
@@ -40,6 +41,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -65,6 +67,7 @@ import com.example.data.model.AppSettings
 import com.example.data.model.AspectRatioMode
 import com.example.data.model.AudioChannelMode
 import com.example.data.model.Channel
+import com.example.data.model.DeinterlaceMode
 import com.example.data.model.VisualStylePreset
 import com.example.player.ManagedPlayerInstance
 import com.example.ui.MultiScreenLayout
@@ -278,6 +281,16 @@ fun MultiScreenScreen(
 
     // Channel picker dialog (-1 means append to next empty slot)
     pickingChannelForSlot?.let { slotIdx ->
+        var channelQuery by remember(slotIdx) { mutableStateOf("") }
+        val filteredChannels = remember(allChannels, channelQuery) {
+            val q = channelQuery.trim()
+            if (q.isBlank()) allChannels
+            else allChannels.filter { ch ->
+                ch.name.contains(q, ignoreCase = true) ||
+                    ch.groupTitle.contains(q, ignoreCase = true) ||
+                    ch.channelNumberRaw.contains(q, ignoreCase = true)
+            }
+        }
         AlertDialog(
             onDismissRequest = { pickingChannelForSlot = null },
             title = {
@@ -290,47 +303,78 @@ fun MultiScreenScreen(
                 if (allChannels.isEmpty()) {
                     Text("Belum ada saluran tersedia. Tambahkan playlist di Pengaturan -> Pemberi.")
                 } else {
-                    LazyColumn(
-                        modifier = Modifier.heightIn(min = 120.dp, max = 210.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(allChannels, key = { it.id }) { ch ->
-                            var focused by remember { mutableStateOf(false) }
-                            Surface(
-                                color = if (focused) AmberFocus.copy(alpha = 0.65f) else Color.Transparent,
-                                border = if (focused) BorderStroke(1.5.dp, accent) else null,
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .onFocusChanged { focused = it.isFocused }
-                                    .focusable()
-                                    .clickable {
-                                        if (slotIdx < 0) onAddNextChannel(ch)
-                                        else onAssignChannel(slotIdx, ch)
-                                        pickingChannelForSlot = null
-                                        touchOverlay()
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = channelQuery,
+                            onValueChange = { channelQuery = it },
+                            placeholder = { Text("Cari saluran, nomor CH, atau grup") },
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary)
+                            },
+                            trailingIcon = {
+                                if (channelQuery.isNotBlank()) {
+                                    IconButton(onClick = { channelQuery = "" }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Hapus pencarian", tint = TextSecondary)
                                     }
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("multiscreen_channel_search_input")
+                        )
+
+                        if (filteredChannels.isEmpty()) {
+                            Text(
+                                text = "Tidak ada saluran yang cocok dengan \"$channelQuery\"",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextSecondary,
+                                modifier = Modifier.padding(vertical = 12.dp)
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.heightIn(min = 120.dp, max = 230.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(vertical = 6.dp, horizontal = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    ChannelLogoBox(
-                                        channel = ch,
-                                        showWhiteBox = settings.showWhiteLogoBox,
-                                        showChannelNumber = settings.showChannelNumbers,
-                                        enableOnlineFallback = settings.enableOnlineLogoFallback,
-                                        width = 56.dp,
-                                        height = 44.dp
-                                    )
-                                    Spacer(Modifier.width(10.dp))
-                                    Column {
-                                        Text(ch.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                                        Text(
-                                            if (ch.isRadio) "Radio • ${ch.groupTitle}" else ch.groupTitle,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = TextSecondary
-                                        )
+                                items(filteredChannels, key = { it.id }) { ch ->
+                                    var focused by remember { mutableStateOf(false) }
+                                    Surface(
+                                        color = if (focused) AmberFocus.copy(alpha = 0.65f) else Color.Transparent,
+                                        border = if (focused) BorderStroke(1.5.dp, accent) else null,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .onFocusChanged { focused = it.isFocused }
+                                            .focusable()
+                                            .clickable {
+                                                if (slotIdx < 0) onAddNextChannel(ch)
+                                                else onAssignChannel(slotIdx, ch)
+                                                pickingChannelForSlot = null
+                                                touchOverlay()
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(vertical = 6.dp, horizontal = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            ChannelLogoBox(
+                                                channel = ch,
+                                                showWhiteBox = settings.showWhiteLogoBox,
+                                                showChannelNumber = settings.showChannelNumbers,
+                                                enableOnlineFallback = settings.enableOnlineLogoFallback,
+                                                width = 56.dp,
+                                                height = 44.dp
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Column {
+                                                Text(ch.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                                Text(
+                                                    if (ch.isRadio) "Radio • ${ch.groupTitle}" else ch.groupTitle,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = TextSecondary
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -533,6 +577,8 @@ private fun MultiScreenTile(
                     aspectRatioMode = AspectRatioMode.RATIO_16_9,
                     showWhiteLogoBox = settings.showWhiteLogoBox,
                     enableOnlineLogoFallback = settings.enableOnlineLogoFallback,
+                    deinterlaceMode = DeinterlaceMode.OFF,
+                    allowHardwareSurface = false,
                     modifier = Modifier.fillMaxSize()
                 )
 

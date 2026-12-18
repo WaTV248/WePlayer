@@ -1,7 +1,6 @@
 package com.example.data.parser
 
 import com.example.data.model.Channel
-import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -13,7 +12,8 @@ data class NestedPlaylistRef(
     val title: String = "",
     val groupTitle: String = "",
     val userAgent: String = "",
-    val referer: String = ""
+    val referer: String = "",
+    val origin: String = ""
 )
 
 data class M3uParseResult(
@@ -42,12 +42,17 @@ object M3uParser {
         val epgUrls = linkedSetOf<String>()
 
         BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
+            var playlistDefaultUserAgent = ""
+            var playlistDefaultReferer = ""
+            var playlistDefaultOrigin = ""
             var pendingExtInfLine: String? = null
             var pendingGroup: String? = null
             var pendingLicenseType = ""
             var pendingLicenseKey = ""
             var pendingUserAgent = ""
             var pendingReferer = ""
+            var pendingOrigin = ""
+            val pendingExtraHeaders = linkedMapOf<String, String>()
             var autoNumber = startingIndex
 
             var rawLine: String?
@@ -59,6 +64,12 @@ object M3uParser {
                     line.startsWith("#EXTM3U", ignoreCase = true) -> {
                         val attrs = parseAttributes(line)
                         collectEpgAttributes(attrs, baseUrl, epgUrls)
+                        val globalUa = extractAttrUserAgent(attrs)
+                        if (globalUa.isNotBlank()) playlistDefaultUserAgent = globalUa
+                        val globalRef = extractAttrReferer(attrs)
+                        if (globalRef.isNotBlank()) playlistDefaultReferer = globalRef
+                        val globalOrigin = extractAttrOrigin(attrs)
+                        if (globalOrigin.isNotBlank()) playlistDefaultOrigin = globalOrigin
                     }
 
                     line.startsWith("#EXTINF:", ignoreCase = true) -> {
@@ -85,12 +96,35 @@ object M3uParser {
 
                     line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
                         val opt = line.substringAfter("#EXTVLCOPT:", "").trim()
-                        when {
-                            opt.startsWith("http-user-agent=", ignoreCase = true) -> {
-                                pendingUserAgent = opt.substringAfter("=")
+                        if (opt.contains("=")) {
+                            val optKey = opt.substringBefore("=").trim().lowercase()
+                            val optVal = opt.substringAfter("=", "").trim().trim('"', '\'')
+                            if (optVal.isNotBlank()) {
+                                when (optKey) {
+                                    "http-user-agent", "user-agent" -> {
+                                        pendingUserAgent = optVal
+                                    }
+                                    "http-referrer", "http-referer", "referer", "referrer" -> {
+                                        pendingReferer = optVal
+                                    }
+                                    "http-origin", "origin" -> {
+                                        pendingOrigin = optVal
+                                    }
+                                }
                             }
-                            opt.startsWith("http-referrer=", ignoreCase = true) -> {
-                                pendingReferer = opt.substringAfter("=")
+                        }
+                    }
+
+                    line.startsWith("#EXTHTTP:", ignoreCase = true) -> {
+                        val rawJson = line.substringAfter("#EXTHTTP:", "").trim()
+                        parseFlatJsonHeaders(rawJson).forEach { (key, valStr) ->
+                            when {
+                                key.equals("User-Agent", ignoreCase = true) -> pendingUserAgent = valStr
+                                key.equals("Referer", ignoreCase = true) ||
+                                    key.equals("Referrer", ignoreCase = true) -> pendingReferer = valStr
+                                key.equals("Origin", ignoreCase = true) ||
+                                    key.equals("http-origin", ignoreCase = true) -> pendingOrigin = valStr
+                                else -> pendingExtraHeaders[key] = valStr
                             }
                         }
                     }
@@ -112,6 +146,22 @@ object M3uParser {
                             ?.ifBlank { cleanUrl.substringAfterLast("/").substringBefore("?") }
                             ?: cleanUrl.substringAfterLast("/").substringBefore("?")
 
+                        val pipeUa = findHeaderIgnoreCase(pipeHeaders, "User-Agent", "http-user-agent")
+                        val pipeRef = findHeaderIgnoreCase(pipeHeaders, "Referer", "Referrer", "http-referrer", "http-referer")
+                        val pipeOrigin = findHeaderIgnoreCase(pipeHeaders, "Origin", "http-origin")
+                        val resolvedUa = pipeUa
+                            .ifBlank { pendingUserAgent }
+                            .ifBlank { extractAttrUserAgent(attrs) }
+                            .ifBlank { playlistDefaultUserAgent }
+                        val resolvedRef = pipeRef
+                            .ifBlank { pendingReferer }
+                            .ifBlank { extractAttrReferer(attrs) }
+                            .ifBlank { playlistDefaultReferer }
+                        val resolvedOrigin = pipeOrigin
+                            .ifBlank { pendingOrigin }
+                            .ifBlank { extractAttrOrigin(attrs) }
+                            .ifBlank { playlistDefaultOrigin }
+
                         val typeAttr = attrs["type"].orEmpty().trim()
                         val pathWithoutQuery = cleanUrl.substringBefore('?')
                         val isExplicitPlaylist = typeAttr.equals("playlist", ignoreCase = true)
@@ -119,12 +169,6 @@ object M3uParser {
                             pathWithoutQuery.endsWith(".m3u", ignoreCase = true)
 
                         if ((isExplicitPlaylist || isBareM3uRef) && cleanUrl.isNotBlank()) {
-                            val ua = pendingUserAgent.ifBlank {
-                                pipeHeaders["User-Agent"] ?: pipeHeaders["user-agent"] ?: ""
-                            }
-                            val ref = pendingReferer.ifBlank {
-                                pipeHeaders["Referer"] ?: pipeHeaders["referer"] ?: ""
-                            }
                             val nestedGroup = attrs["group-title"].orEmpty()
                                 .ifBlank { pendingGroup.orEmpty() }
                                 .ifBlank { displayName.trim() }
@@ -133,8 +177,9 @@ object M3uParser {
                                     url = cleanUrl,
                                     title = displayName.trim(),
                                     groupTitle = nestedGroup,
-                                    userAgent = ua,
-                                    referer = ref
+                                    userAgent = resolvedUa,
+                                    referer = resolvedRef,
+                                    origin = resolvedOrigin
                                 )
                             )
                         } else if (cleanUrl.isNotBlank()) {
@@ -147,20 +192,30 @@ object M3uParser {
                                 .ifBlank { defaultGroupTitle }
                                 .ifBlank { "Umum" }
 
-                            val isRadio = attrs["radio"].equals("true", ignoreCase = true) ||
-                                groupTitle.contains("radio", ignoreCase = true) ||
-                                pathWithoutQuery.endsWith(".aac", ignoreCase = true) ||
-                                pathWithoutQuery.endsWith(".mp3", ignoreCase = true) ||
-                                pathWithoutQuery.endsWith(".ogg", ignoreCase = true) ||
-                                pathWithoutQuery.endsWith(".pls", ignoreCase = true)
+                            val isRadio = isRadioChannel(
+                                attrs = attrs,
+                                displayName = displayName,
+                                groupTitle = groupTitle,
+                                streamUrl = cleanUrl
+                            )
 
                             val logoUrl = attrs["tvg-logo"].orEmpty().trim()
                             val tvgId = attrs["tvg-id"].orEmpty().trim()
                             val tvgName = attrs["tvg-name"].orEmpty().trim().ifBlank { displayName.trim() }
 
-                            val ua = pendingUserAgent.ifBlank { pipeHeaders["User-Agent"] ?: pipeHeaders["user-agent"] ?: "" }
-                            val ref = pendingReferer.ifBlank { pipeHeaders["Referer"] ?: pipeHeaders["referer"] ?: "" }
-                            val extraJson = if (pipeHeaders.isNotEmpty()) JSONObject(pipeHeaders as Map<*, *>).toString() else ""
+                            val combinedHeaders = LinkedHashMap<String, String>()
+                            combinedHeaders.putAll(pendingExtraHeaders)
+                            combinedHeaders.putAll(pipeHeaders)
+                            if (resolvedOrigin.isNotBlank()) {
+                                val existingOriginKeys = combinedHeaders.keys.filter {
+                                    it.equals("Origin", ignoreCase = true) || it.equals("http-origin", ignoreCase = true)
+                                }
+                                existingOriginKeys.forEach { combinedHeaders.remove(it) }
+                                combinedHeaders["Origin"] = resolvedOrigin
+                            }
+                            val extraJson = if (combinedHeaders.isNotEmpty()) {
+                                encodeFlatJsonHeaders(combinedHeaders)
+                            } else ""
 
                             channels.add(
                                 Channel(
@@ -178,8 +233,8 @@ object M3uParser {
                                     isRadio = isRadio,
                                     licenseType = pendingLicenseType,
                                     licenseKey = pendingLicenseKey,
-                                    userAgent = ua,
-                                    referer = ref,
+                                    userAgent = resolvedUa,
+                                    referer = resolvedRef,
                                     extraHeadersJson = extraJson
                                 )
                             )
@@ -192,6 +247,8 @@ object M3uParser {
                         pendingLicenseKey = ""
                         pendingUserAgent = ""
                         pendingReferer = ""
+                        pendingOrigin = ""
+                        pendingExtraHeaders.clear()
                     }
                 }
             }
@@ -202,6 +259,39 @@ object M3uParser {
             nestedPlaylists = nestedPlaylists,
             epgUrls = epgUrls.toList()
         )
+    }
+
+    private fun extractAttrUserAgent(attrs: Map<String, String>): String {
+        return (attrs["user-agent"]
+            ?: attrs["http-user-agent"]
+            ?: attrs["tvg-user-agent"]
+            ?: attrs["ua"])
+            .orEmpty()
+            .trim()
+    }
+
+    private fun extractAttrReferer(attrs: Map<String, String>): String {
+        return (attrs["referer"]
+            ?: attrs["referrer"]
+            ?: attrs["http-referer"]
+            ?: attrs["http-referrer"])
+            .orEmpty()
+            .trim()
+    }
+
+    private fun extractAttrOrigin(attrs: Map<String, String>): String {
+        return (attrs["origin"]
+            ?: attrs["http-origin"])
+            .orEmpty()
+            .trim()
+    }
+
+    private fun findHeaderIgnoreCase(headers: Map<String, String>, vararg keys: String): String {
+        for (target in keys) {
+            val match = headers.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }
+            if (match != null && match.value.isNotBlank()) return match.value
+        }
+        return ""
     }
 
     private fun collectEpgAttributes(
@@ -293,5 +383,118 @@ object M3uParser {
         val md = MessageDigest.getInstance("SHA-256")
         val digest = md.digest("$providerId|$url|$name|$chNo".toByteArray())
         return digest.take(12).joinToString("") { "%02x".format(it) }
+    }
+
+    private val radioWordRegex = Regex("""\b(radio|webradio|siaran radio)\b""", RegexOption.IGNORE_CASE)
+    private val fmStationRegex = Regex("""\b\d{2,3}([.,]\d+)?\s*fm\b|\bfm\s*\d{2,3}([.,]\d+)?\b""", RegexOption.IGNORE_CASE)
+    private val audioStreamExtRegex = Regex("""\.(aac|aacp|mp3|ogg|oga|opus|m4a|flac|wav|pls|m3u)(\?|$)""", RegexOption.IGNORE_CASE)
+
+    fun isRadioChannel(
+        attrs: Map<String, String>,
+        displayName: String,
+        groupTitle: String,
+        streamUrl: String
+    ): Boolean {
+        val typeAttr = attrs["type"].orEmpty().trim()
+        val tvgTypeAttr = attrs["tvg-type"].orEmpty().trim()
+        val mediaTypeAttr = attrs["media-type"].orEmpty().trim()
+        val radioAttr = attrs["radio"].orEmpty().trim()
+        val explicitRadio = typeAttr.equals("radio", ignoreCase = true) ||
+            tvgTypeAttr.equals("radio", ignoreCase = true) ||
+            mediaTypeAttr.equals("radio", ignoreCase = true) ||
+            radioAttr.equals("true", ignoreCase = true) ||
+            radioAttr == "1" ||
+            radioAttr.equals("yes", ignoreCase = true)
+        if (explicitRadio) return true
+        return isLikelyRadioHeuristic(displayName, groupTitle, streamUrl)
+    }
+
+    fun isLikelyRadioHeuristic(
+        displayName: String,
+        groupTitle: String,
+        streamUrl: String
+    ): Boolean {
+        val pathOnly = streamUrl.substringBefore('?')
+        if (groupTitle.contains("radio", ignoreCase = true) ||
+            groupTitle.contains("webradio", ignoreCase = true) ||
+            groupTitle.equals("FM", ignoreCase = true)
+        ) {
+            return true
+        }
+        if (audioStreamExtRegex.containsMatchIn(pathOnly) && !pathOnly.endsWith(".m3u", ignoreCase = true)) {
+            return true
+        }
+        val lowerUrl = streamUrl.lowercase()
+        if (lowerUrl.contains("icecast") || lowerUrl.contains("shoutcast") || lowerUrl.contains("/radio/")) {
+            return true
+        }
+        val hasTvKeyword = Regex("""\btv\b|\btelevision\b""", RegexOption.IGNORE_CASE).containsMatchIn(displayName)
+        if (!hasTvKeyword && (radioWordRegex.containsMatchIn(displayName) || fmStationRegex.containsMatchIn(displayName))) {
+            return true
+        }
+        return false
+    }
+
+    private val flatJsonPairRegex = Regex(""""((?:\\.|[^"\\])*)"\s*:\s*"((?:\\.|[^"\\])*)"""")
+
+    fun parseFlatJsonHeaders(rawJson: String): Map<String, String> {
+        if (rawJson.isBlank()) return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        flatJsonPairRegex.findAll(rawJson).forEach { match ->
+            val key = unescapeJsonString(match.groupValues[1]).trim()
+            val value = unescapeJsonString(match.groupValues[2]).trim()
+            if (key.isNotBlank() && value.isNotBlank()) {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    fun encodeFlatJsonHeaders(headers: Map<String, String>): String {
+        if (headers.isEmpty()) return ""
+        return headers.entries.joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+            "\"${escapeJsonString(k)}\":\"${escapeJsonString(v)}\""
+        }
+    }
+
+    private fun escapeJsonString(input: String): String {
+        val sb = StringBuilder(input.length + 4)
+        for (ch in input) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun unescapeJsonString(input: String): String {
+        if (!input.contains('\\')) return input
+        val sb = StringBuilder(input.length)
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            if (ch == '\\' && i + 1 < input.length) {
+                val next = input[i + 1]
+                when (next) {
+                    '"' -> sb.append('"')
+                    '\\' -> sb.append('\\')
+                    '/' -> sb.append('/')
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    else -> sb.append(next)
+                }
+                i += 2
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
     }
 }
