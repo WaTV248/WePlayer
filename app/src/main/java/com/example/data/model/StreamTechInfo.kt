@@ -15,7 +15,10 @@ data class VideoTrackInfo(
         get() {
             val res = if (width > 0 && height > 0) "${width} × ${height}" else "Video"
             val br = if (bitrateBps > 0) "${(bitrateBps + 500) / 1000} kbps" else "Adaptive"
-            val fpsText = if (frameRate > 0f) " • ${frameRate.toInt()}fps" else ""
+            val fpsText = if (frameRate > 0f) {
+                val f = com.example.player.StreamMediaMetadataExtractor.formatFpsShort(frameRate)
+                if (f.isNotEmpty()) " • ${f}fps" else ""
+            } else ""
             return "$res, $br$fpsText"
         }
 }
@@ -148,11 +151,7 @@ data class StreamTechInfo(
         }
 
     val fpsBadge: String
-        get() = when {
-            frameRate <= 0f -> ""
-            kotlin.math.abs(frameRate - frameRate.toInt()) < 0.08f -> "${frameRate.toInt()}"
-            else -> String.format(java.util.Locale.US, "%.2f", frameRate)
-        }
+        get() = com.example.player.StreamMediaMetadataExtractor.formatFpsShort(frameRate)
 
     val effectiveAudioBitrateBps: Int
         get() = audioBitrateBps.coerceAtLeast(0)
@@ -170,7 +169,10 @@ data class StreamTechInfo(
         get() = if (width > 0 && height > 0) "$width × $height piksel" else "-"
 
     val frameRateFormatted: String
-        get() = if (frameRate > 0f) String.format("%.3f fps", frameRate) else "-"
+        get() = if (frameRate > 0f) {
+            val short = com.example.player.StreamMediaMetadataExtractor.formatFpsShort(frameRate)
+            if (short.contains('.')) "$short fps" else String.format(java.util.Locale.US, "%.2f fps", frameRate)
+        } else "-"
 
     val sampleRateFormatted: String
         get() = if (audioSampleRate > 0) String.format("%.1f kHz (%d Hz)", audioSampleRate / 1000f, audioSampleRate) else "-"

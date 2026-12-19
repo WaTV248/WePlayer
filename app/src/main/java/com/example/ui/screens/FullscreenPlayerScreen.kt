@@ -1419,9 +1419,6 @@ private fun OsdBottomOverlay(
                             if (techInfo.audioChannelMode != AudioChannelMode.STEREO) {
                                 TechBadge(techInfo.audioChannelMode.shortLabel, highlight = AmberBright)
                             }
-                            if (channel?.isRadio != true) {
-                                TechBadge("Drop: ${techInfo.droppedFrames}", testTag = "osd_drop_badge")
-                            }
                         }
                     }
 

@@ -171,6 +171,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingPinChannel = MutableStateFlow<Channel?>(null)
     val pendingPinChannel: StateFlow<Channel?> = _pendingPinChannel.asStateFlow()
 
+    data class BilledMessageNotice(
+        val id: Long,
+        val message: String
+    )
+
+    private val _billedMessageNotice = MutableStateFlow<BilledMessageNotice?>(null)
+    val billedMessageNotice: StateFlow<BilledMessageNotice?> = _billedMessageNotice.asStateFlow()
+    private var billedNoticeSeq = 0L
+
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
@@ -738,9 +747,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isImporting.value = true
             val res = repository.addAndImportM3uProvider(name, m3uUrl, xmltvUrl)
             _isImporting.value = false
-            res.onSuccess { (chCount, epgCount) ->
-                val epgNote = if (epgCount > 0) " & $epgCount jadwal EPG" else ""
-                postBanner("Berhasil memuat $chCount saluran$epgNote")
+            res.onSuccess { importResult ->
+                val epgNote = if (importResult.epgCount > 0) " & ${importResult.epgCount} jadwal EPG" else ""
+                postBanner("Berhasil memuat ${importResult.channelCount} saluran$epgNote")
+                if (importResult.billedMessage.isNotBlank()) {
+                    postBilledMessage(importResult.billedMessage)
+                }
             }.onFailure {
                 postBanner("Gagal memuat playlist: ${it.message}")
             }
@@ -752,9 +764,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isImporting.value = true
             val res = repository.importLocalM3uUri(name, uri)
             _isImporting.value = false
-            res.onSuccess { (chCount, epgCount) ->
-                val epgNote = if (epgCount > 0) " & $epgCount jadwal EPG" else ""
-                postBanner("Berhasil mengimpor $chCount saluran$epgNote")
+            res.onSuccess { importResult ->
+                val epgNote = if (importResult.epgCount > 0) " & ${importResult.epgCount} jadwal EPG" else ""
+                postBanner("Berhasil mengimpor ${importResult.channelCount} saluran$epgNote")
+                if (importResult.billedMessage.isNotBlank()) {
+                    postBilledMessage(importResult.billedMessage)
+                }
             }.onFailure {
                 postBanner("Gagal membaca berkas M3U: ${it.message}")
             }
@@ -765,8 +780,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isImporting.value = true
             runCatching { repository.refreshProvider(provider.id) }
-                .onSuccess { (chCount, epgCount) ->
-                    postBanner("Diperbarui: $chCount saluran, $epgCount EPG")
+                .onSuccess { importResult ->
+                    postBanner("Diperbarui: ${importResult.channelCount} saluran, ${importResult.epgCount} EPG")
+                    if (importResult.billedMessage.isNotBlank()) {
+                        postBilledMessage(importResult.billedMessage)
+                    }
                 }.onFailure {
                     postBanner("Gagal memperbarui: ${it.message}")
                 }
@@ -786,16 +804,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!silent) _isImporting.value = true
         var totalCh = 0
         var totalEpg = 0
+        val billedMessages = linkedSetOf<String>()
         activeProviders.forEach { p ->
             runCatching { repository.refreshProvider(p.id) }
-                .onSuccess { (c, e) ->
-                    totalCh += c
-                    totalEpg += e
+                .onSuccess { importResult ->
+                    totalCh += importResult.channelCount
+                    totalEpg += importResult.epgCount
+                    if (importResult.billedMessage.isNotBlank()) {
+                        billedMessages.add(importResult.billedMessage)
+                    }
                 }
         }
         if (!silent) {
             _isImporting.value = false
             postBanner("Semua playlist diperbarui: $totalCh saluran, $totalEpg EPG")
+        }
+        if (billedMessages.isNotEmpty()) {
+            postBilledMessage(billedMessages.joinToString("   •   "))
         }
     }
 
@@ -964,6 +989,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(emptyList())
     }
 
+    fun postBilledMessage(message: String) {
+        val clean = message.trim()
+        if (clean.isBlank()) return
+        billedNoticeSeq += 1L
+        _billedMessageNotice.value = BilledMessageNotice(id = billedNoticeSeq, message = clean)
+    }
+
+    fun clearBilledMessage(noticeId: Long? = null) {
+        val cur = _billedMessageNotice.value ?: return
+        if (noticeId == null || cur.id == noticeId) {
+            _billedMessageNotice.value = null
+        }
+    }
+
     fun postBanner(msg: String) {
         _statusBanner.value = msg
     }
@@ -993,10 +1032,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 }
 
+private fun extractNumericChannelParts(channel: Channel): List<Int> {
+    val cleaned = channel.channelNumberRaw
+        .trim()
+        .removePrefix("CH")
+        .removePrefix("ch")
+        .trim()
+    if (cleaned.isEmpty()) return listOf(channel.channelNumber)
+    val parts = Regex("""\d+""")
+        .findAll(cleaned)
+        .mapNotNull { it.value.toIntOrNull() }
+        .toList()
+    return if (parts.isEmpty()) listOf(channel.channelNumber) else parts
+}
+
+private fun compareByChannelNumberOrder(a: Channel, b: Channel): Int {
+    val numCmp = a.channelNumber.compareTo(b.channelNumber)
+    if (numCmp != 0) return numCmp
+
+    val partsA = extractNumericChannelParts(a)
+    val partsB = extractNumericChannelParts(b)
+    val minSize = minOf(partsA.size, partsB.size)
+    for (i in 0 until minSize) {
+        val partCmp = partsA[i].compareTo(partsB[i])
+        if (partCmp != 0) return partCmp
+    }
+    val lenCmp = partsA.size.compareTo(partsB.size)
+    if (lenCmp != 0) return lenCmp
+
+    val rawCmp = a.channelNumberRaw.compareTo(b.channelNumberRaw, ignoreCase = true)
+    if (rawCmp != 0) return rawCmp
+    return 0
+}
+
 /**
  * Keeps channels strictly grouped by playlist order (Playlist 1 first, then Playlist 2, etc.)
- * without mixing playlists, and assigns continuous non-overlapping channel numbers across playlists
- * (e.g., Playlist 1: 1..100, Playlist 2: 101.., Playlist 3: ...).
+ * without mixing playlists, preserves explicit M3U `ch-number` tags, and sorts channels
+ * strictly by channel number order without mixing different `ch-number` entries.
  */
 fun sortAndNumberChannelsByPlaylist(
     channels: List<Channel>,
@@ -1012,47 +1084,93 @@ fun sortAndNumberChannelsByPlaylist(
     val remainingIds = grouped.keys.filterNot { it in enabledOrderedIds }.sorted()
     val playlistOrder = (enabledOrderedIds + remainingIds).filter { grouped.containsKey(it) }
 
+    val channelNumberComparator = Comparator<Channel> { a, b ->
+        compareByChannelNumberOrder(a, b)
+    }
+
     val result = ArrayList<Channel>(channels.size)
     var nextStart = 1
     for (pid in playlistOrder) {
         val rawList = grouped[pid].orEmpty()
         val sortedWithinPlaylist = when (sortMode) {
-            ChannelSortMode.CHANNEL_NUMBER -> rawList.sortedWith(
-                compareBy({ it.channelNumber }, { it.name.lowercase() })
-            )
+            ChannelSortMode.CHANNEL_NUMBER -> rawList.sortedWith(channelNumberComparator)
             ChannelSortMode.NAME_ASC -> rawList.sortedBy { it.name.lowercase() }
             ChannelSortMode.GROUP -> rawList.sortedWith(
-                compareBy({ it.groupTitle.lowercase() }, { it.channelNumber }, { it.name.lowercase() })
+                compareBy<Channel> { it.groupTitle.lowercase() }
+                    .thenComparator { a, b -> compareByChannelNumberOrder(a, b) }
+                    .thenBy { it.name.lowercase() }
             )
         }
-        val minCh = sortedWithinPlaylist.minOfOrNull { it.channelNumber } ?: 1
-        val offset = if (minCh < nextStart) nextStart - minCh else 0
-        var running = nextStart
-        sortedWithinPlaylist.forEachIndexed { idx, ch ->
-            val assigned = if (sortMode == ChannelSortMode.CHANNEL_NUMBER) {
-                val candidate = (ch.channelNumber + offset).coerceAtLeast(nextStart + idx)
-                maxOf(running, candidate)
+
+        val usedInPlaylist = sortedWithinPlaylist
+            .filter { it.hasExplicitChNumber }
+            .map { it.channelNumber }
+            .toHashSet()
+
+        val autoChannels = sortedWithinPlaylist.filter { !it.hasExplicitChNumber }
+        val minAutoCh = autoChannels.minOfOrNull { it.channelNumber } ?: 1
+        val autoOffset = if (minAutoCh < nextStart) nextStart - minAutoCh else 0
+        var autoSeqIdx = 0
+        var maxAssignedInPlaylist = nextStart - 1
+
+        val numberedPlaylist = ArrayList<Channel>(sortedWithinPlaylist.size)
+        sortedWithinPlaylist.forEach { ch ->
+            val assigned: Int
+            val assignedRaw: String
+            if (ch.hasExplicitChNumber) {
+                assigned = ch.channelNumber
+                assignedRaw = ch.channelNumberRaw.ifBlank { ch.channelNumber.toString() }
             } else {
-                nextStart + idx
+                var candidate = if (sortMode == ChannelSortMode.CHANNEL_NUMBER) {
+                    maxOf(nextStart, ch.channelNumber + autoOffset)
+                } else {
+                    nextStart + autoSeqIdx
+                }
+                while (!usedInPlaylist.add(candidate)) {
+                    candidate++
+                }
+                assigned = candidate
+                assignedRaw = if (
+                    sortMode == ChannelSortMode.CHANNEL_NUMBER &&
+                    assigned == ch.channelNumber &&
+                    autoOffset == 0 &&
+                    ch.channelNumberRaw.isNotBlank()
+                ) {
+                    ch.channelNumberRaw
+                } else {
+                    assigned.toString()
+                }
+                autoSeqIdx++
             }
-            running = assigned + 1
-            val effectiveIsRadio = ch.isRadio || M3uParser.isLikelyRadioHeuristic(ch.name, ch.groupTitle, ch.streamUrl)
-            result.add(
+
+            if (assigned > maxAssignedInPlaylist) {
+                maxAssignedInPlaylist = assigned
+            }
+
+            val effectiveIsRadio = ch.isRadio
+            numberedPlaylist.add(
                 if (assigned == ch.channelNumber &&
-                    ch.channelNumberRaw == assigned.toString() &&
+                    assignedRaw == ch.channelNumberRaw &&
                     effectiveIsRadio == ch.isRadio
                 ) {
                     ch
                 } else {
                     ch.copy(
                         channelNumber = assigned,
-                        channelNumberRaw = assigned.toString(),
+                        channelNumberRaw = assignedRaw,
                         isRadio = effectiveIsRadio
                     )
                 }
             )
         }
-        nextStart = running
+
+        val finalPlaylist = if (sortMode == ChannelSortMode.CHANNEL_NUMBER) {
+            numberedPlaylist.sortedWith(channelNumberComparator)
+        } else {
+            numberedPlaylist
+        }
+        result.addAll(finalPlaylist)
+        nextStart = maxOf(nextStart, maxAssignedInPlaylist + 1)
     }
     return result
 }

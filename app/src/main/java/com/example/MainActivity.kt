@@ -64,6 +64,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -82,6 +83,7 @@ import com.example.ui.MainViewModel
 import com.example.ui.components.AppTopBar
 import com.example.ui.components.ChannelLogoBox
 import com.example.ui.components.MarbleAppBackdrop
+import com.example.ui.components.WithSafeTextToolbar
 import com.example.ui.screens.EpgScheduleScreen
 import com.example.ui.screens.FullscreenPlayerScreen
 import com.example.ui.screens.HomeScreen
@@ -112,14 +114,23 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         hideSystemStatusBar()
 
         setContent {
-            LayarTvAppRoot(
-                viewModel = mainViewModel,
-                isInPipMode = isInPipState.value,
-                onRequestPip = { enterPipSafely() }
-            )
+            WithSafeTextToolbar {
+                LayarTvAppRoot(
+                    viewModel = mainViewModel,
+                    isInPipMode = isInPipState.value,
+                    onRequestPip = { enterPipSafely() }
+                )
+            }
         }
     }
 
@@ -170,13 +181,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun hideSystemStatusBar() {
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
         WindowInsetsControllerCompat(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             hide(WindowInsetsCompat.Type.statusBars())
@@ -227,6 +231,7 @@ fun LayarTvAppRoot(
     val multiLayout by viewModel.multiLayout.collectAsStateWithLifecycle()
     val multiSlots by viewModel.multiSlots.collectAsStateWithLifecycle()
     val pendingPinChannel by viewModel.pendingPinChannel.collectAsStateWithLifecycle()
+    val billedMessageNotice by viewModel.billedMessageNotice.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBanner.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
     val blindSearchState by viewModel.blindSearchState.collectAsStateWithLifecycle()
@@ -234,11 +239,18 @@ fun LayarTvAppRoot(
 
     var initialSettingsSection by remember { mutableStateOf(SettingsSection.ROOT) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val textToolbar = LocalTextToolbar.current
     val context = LocalContext.current
     val activity = context as? Activity
     val isTvDevice = remember(context) {
         val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    LaunchedEffect(isInPipMode, currentDest, showSettings, showSearch) {
+        if (isInPipMode || (!showSettings && !showSearch)) {
+            textToolbar.hide()
+        }
     }
 
     val isStreamingActive = currentDest == AppDestination.FULLSCREEN_PLAYER ||
@@ -643,6 +655,15 @@ fun LayarTvAppRoot(
                     }
 
                     if (!isInPipMode) {
+                        billedMessageNotice?.let { notice ->
+                            com.example.ui.components.BilledMessageRunningBanner(
+                                noticeId = notice.id,
+                                message = notice.message,
+                                useAmberAccent = useAmber,
+                                onDismiss = { id -> viewModel.clearBilledMessage(id) },
+                                modifier = Modifier.align(Alignment.TopCenter)
+                            )
+                        }
                         SnackbarHost(
                             hostState = snackbarHostState,
                             modifier = Modifier
@@ -680,16 +701,17 @@ private fun SearchChannelsDialog(
         onDismissRequest = onDismiss,
         title = { Text("Pencarian Video & Saluran") },
         text = {
-            Column {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = onQueryChange,
-                    label = { Text("Nama saluran, nomor CH, atau grup") },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("global_search_input")
-                )
+            WithSafeTextToolbar {
+                Column {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = onQueryChange,
+                        label = { Text("Nama saluran, nomor CH, atau grup") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("global_search_input")
+                    )
                 Spacer(Modifier.height(10.dp))
                 LazyColumn(
                     modifier = Modifier.heightIn(min = 100.dp, max = 185.dp),
@@ -731,6 +753,7 @@ private fun SearchChannelsDialog(
                             }
                         }
                     }
+                    }
                 }
             }
         },
@@ -756,31 +779,33 @@ private fun ParentalPinDialog(
         onDismissRequest = onDismiss,
         title = { Text("Siaran Terkunci ($ageRating+)") },
         text = {
-            Column {
-                Text(
-                    text = "Program pada ${channel.name} memiliki rating usia $ageRating+. Masukkan PIN untuk membuka siaran.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary
-                )
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = pin,
-                    onValueChange = {
-                        pin = it.filter { c -> c.isDigit() }.take(6)
-                        wrongPin = false
-                    },
-                    label = { Text("PIN Orang Tua") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    singleLine = true,
-                    isError = wrongPin,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("parental_unlock_pin_input")
-                )
-                if (wrongPin) {
-                    Spacer(Modifier.height(4.dp))
-                    Text("PIN salah. Coba lagi.", color = CrimsonLive, style = MaterialTheme.typography.bodyMedium)
+            WithSafeTextToolbar {
+                Column {
+                    Text(
+                        text = "Program pada ${channel.name} memiliki rating usia $ageRating+. Masukkan PIN untuk membuka siaran.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = {
+                            pin = it.filter { c -> c.isDigit() }.take(6)
+                            wrongPin = false
+                        },
+                        label = { Text("PIN Orang Tua") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        singleLine = true,
+                        isError = wrongPin,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("parental_unlock_pin_input")
+                    )
+                    if (wrongPin) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("PIN salah. Coba lagi.", color = CrimsonLive, style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
             }
         },

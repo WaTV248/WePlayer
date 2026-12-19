@@ -19,7 +19,8 @@ data class Channel(
     val referer: String = "",
     val extraHeadersJson: String = "",
     val isFavorite: Boolean = false,
-    val preferredDecoder: String? = null
+    val preferredDecoder: String? = null,
+    val hasExplicitChNumber: Boolean = false
 ) {
     val displayNumberLabel: String
         get() = if (channelNumberRaw.isNotBlank()) "CH $channelNumberRaw" else "CH $channelNumber"

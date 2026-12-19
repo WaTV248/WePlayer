@@ -30,10 +30,36 @@ data class ParsedTsElementaryMetadata(
     val chromaFormatIdc: Int? = null,
     val videoFrameRateFps: Float? = null,
     val videoContentBitrateBps: Int? = null,
-    val audioContentBitrateBps: Int? = null
+    val audioContentBitrateBps: Int? = null,
+    val detectedSubtitleStandards: List<String> = emptyList()
 )
 
 object StreamMediaMetadataExtractor {
+
+    fun snapSourceBroadcastFps(rawFps: Float): Float {
+        if (!rawFps.isFinite() || rawFps <= 0f) return 0f
+        val standards = floatArrayOf(23.976f, 24f, 25f, 29.97f, 30f, 50f, 59.94f, 59.97f, 60f)
+        var bestStd = 0f
+        var bestDiff = Float.MAX_VALUE
+        for (std in standards) {
+            val diff = abs(rawFps - std)
+            if (diff < bestDiff) {
+                bestDiff = diff
+                bestStd = std
+            }
+        }
+        return if (bestDiff <= 0.85f) bestStd else kotlin.math.round(rawFps * 100f) / 100f
+    }
+
+    fun formatFpsShort(fps: Float): String {
+        if (!fps.isFinite() || fps <= 0f) return ""
+        val roundedInt = kotlin.math.round(fps).toInt()
+        return if (abs(fps - roundedInt) < 0.008f) {
+            "$roundedInt"
+        } else {
+            String.format(java.util.Locale.US, "%.2f", fps).trimEnd('0').trimEnd('.')
+        }
+    }
 
     fun parseTsSegment(bytes: ByteArray): ParsedTsElementaryMetadata {
         if (bytes.size < 188) return ParsedTsElementaryMetadata()
@@ -54,11 +80,14 @@ object StreamMediaMetadataExtractor {
         var audioIsAc3Desc = false
         var audioIsEac3Desc = false
         var audioIsOpusDesc = false
+        val detectedSubStandards = LinkedHashSet<String>()
 
         var firstVideoPts90k: Long? = null
         var lastVideoPts90k: Long? = null
         var videoEsBytesAccumulated = 0L
         var videoEsBytesAtLastPts = 0L
+        val videoPtsSamples = ArrayList<Long>(64)
+
         var firstAudioPts90k: Long? = null
         var lastAudioPts90k: Long? = null
         var audioEsBytesAccumulated = 0L
@@ -81,6 +110,10 @@ object StreamMediaMetadataExtractor {
         var audioFrameRateFps: Float? = null
         var audioBitrateMode: String? = null
         var parsedMpegAudioBitrateBps: Int? = null
+
+        // Assemble multi-packet PES video header buffer so SPS/VPS NALUs spanning 188B TS packets still parse cleanly
+        val videoNalScratch = java.io.ByteArrayOutputStream(4096)
+        var collectingVideoHeader = false
 
         var offset = syncOffset
         while (offset + 188 <= bytes.size) {
@@ -145,13 +178,30 @@ object StreamMediaMetadataExtractor {
                         var hasAc3 = false
                         var hasEac3 = false
                         var hasOpus = false
+                        var hasDvbSub = false
+                        var hasTeletext = false
+                        var hasAribB24 = false
                         while (d + 2 <= descEnd) {
                             val tag = bytes[d].toInt() and 0xFF
                             val dLen = bytes[d + 1].toInt() and 0xFF
                             when (tag) {
+                                0x56 -> hasTeletext = true
+                                0x59 -> hasDvbSub = true
                                 0x6A -> hasAc3 = true
                                 0x7A -> hasEac3 = true
                                 0x7F -> if (d + 2 < descEnd && (bytes[d + 2].toInt() and 0xFF) == 0x80) hasOpus = true
+                                0xFD -> if (d + 3 < descEnd) {
+                                    val compId = ((bytes[d + 2].toInt() and 0xFF) shl 8) or (bytes[d + 3].toInt() and 0xFF)
+                                    if (compId == 0x0008 || compId == 0x0007 || compId == 0x0012) {
+                                        hasAribB24 = true
+                                    }
+                                }
+                                0x52 -> if (d + 2 < descEnd) {
+                                    val cTag = bytes[d + 2].toInt() and 0xFF
+                                    if (cTag in 0x30..0x37 || cTag == 0x87) {
+                                        hasAribB24 = true
+                                    }
+                                }
                             }
                             d += 2 + dLen
                         }
@@ -172,7 +222,13 @@ object StreamMediaMetadataExtractor {
                                     if (sType == 0x87) hasEac3 = true
                                 }
                             }
+                            0x59 -> {
+                                detectedSubStandards.add("DVB Subtitle")
+                            }
                             0x06 -> {
+                                if (hasDvbSub) detectedSubStandards.add("DVB Subtitle")
+                                if (hasTeletext) detectedSubStandards.add("Teletext")
+                                if (hasAribB24) detectedSubStandards.add("ARIB STD-B24")
                                 if ((hasAc3 || hasEac3 || hasOpus) && audioPid == null) {
                                     audioPid = elemPid
                                     audioStreamType = sType
@@ -195,65 +251,54 @@ object StreamMediaMetadataExtractor {
                     val hdrLen = bytes[payloadStart + 8].toInt() and 0xFF
                     val esStart = payloadStart + 9 + hdrLen
                     if (pts != null) {
+                        if (videoPtsSamples.size < 96) {
+                            videoPtsSamples.add(pts)
+                        }
                         if (firstVideoPts90k == null) {
                             firstVideoPts90k = pts
                             videoEsBytesAccumulated = 0L
                             videoEsBytesAtLastPts = 0L
-                        } else if (pts > firstVideoPts90k && (pts - firstVideoPts90k) <= 2_700_000L) {
-                            lastVideoPts90k = pts
-                            videoEsBytesAtLastPts = videoEsBytesAccumulated
+                        } else {
+                            val delta = ptsDiff90k(firstVideoPts90k, pts)
+                            if (delta in 1L..2_700_000L) {
+                                lastVideoPts90k = pts
+                                videoEsBytesAtLastPts = videoEsBytesAccumulated
+                            }
                         }
                     }
                     if (esStart < pktEnd && firstVideoPts90k != null) {
                         videoEsBytesAccumulated += (pktEnd - esStart).toLong()
                     }
-                    if (esStart + 6 < pktEnd) {
-                        if (videoStreamType == 0x1B && avcProfile == null) {
-                            // Search NAL 7 (SPS)
-                            for (i in esStart until pktEnd - 5) {
-                                if (bytes[i] == 0x00.toByte() && bytes[i + 1] == 0x00.toByte() && bytes[i + 2] == 0x01.toByte()) {
-                                    val nalType = bytes[i + 3].toInt() and 0x1F
-                                    if (nalType == 7 && i + 6 < pktEnd) {
-                                        avcProfile = bytes[i + 4].toInt() and 0xFF
-                                        avcLevel = bytes[i + 6].toInt() and 0xFF
-                                        break
-                                    }
-                                }
-                            }
-                        } else if (videoStreamType == 0x24 && hevcProfile == null) {
-                            for (i in esStart until pktEnd - 6) {
-                                if (bytes[i] == 0x00.toByte() && bytes[i + 1] == 0x00.toByte() && bytes[i + 2] == 0x01.toByte()) {
-                                    val nalType = (bytes[i + 3].toInt() and 0x7E) ushr 1
-                                    if (nalType == 33 && i + 17 < pktEnd) {
-                                        hevcProfile = bytes[i + 6].toInt() and 0x1F
-                                        hevcLevel = bytes[i + 17].toInt() and 0xFF
-                                        break
-                                    }
-                                }
-                            }
-                        } else if ((videoStreamType == 0x01 || videoStreamType == 0x02)) {
-                            for (i in esStart until pktEnd - 5) {
-                                if (bytes[i] == 0x00.toByte() && bytes[i + 1] == 0x00.toByte() && bytes[i + 2] == 0x01.toByte()) {
-                                    val startCode = bytes[i + 3].toInt() and 0xFF
-                                    if (startCode == 0xB3 && videoFps == null && i + 7 < pktEnd) {
-                                        val fpsCode = bytes[i + 7].toInt() and 0x0F
-                                        videoFps = mpeg2FrameRate(fpsCode)
-                                    } else if (startCode == 0xB5 &&
-                                        scanType == null &&
-                                        ((bytes[i + 4].toInt() and 0xF0) ushr 4) == 1
-                                    ) {
-                                        val progressiveSeq = ((bytes[i + 5].toInt() and 0x08) != 0)
-                                        scanType = if (progressiveSeq) "Progresif (Progressive)" else "Interlaced"
-                                        scanOrder = if (progressiveSeq) "Progresif" else "Top Field First"
-                                        chromaIdc = (bytes[i + 5].toInt() ushr 1) and 0x03
-                                        bitDepthLuma = 8
-                                    }
-                                }
-                            }
+
+                    // Parse previous assembled PES header bytes if needed
+                    if (videoNalScratch.size() > 0 && videoFps == null) {
+                        val assembled = videoNalScratch.toByteArray()
+                        val info = parseVideoParameterSets(videoStreamType, assembled)
+                        if (info.profile != null) {
+                            if (videoStreamType == 0x1B) avcProfile = info.profile
+                            if (videoStreamType == 0x24) hevcProfile = info.profile
                         }
+                        if (info.level != null) {
+                            if (videoStreamType == 0x1B) avcLevel = info.level
+                            if (videoStreamType == 0x24) hevcLevel = info.level
+                        }
+                        if (info.bitDepth != null) bitDepthLuma = info.bitDepth
+                        if (info.chromaIdc != null) chromaIdc = info.chromaIdc
+                        if (info.scanType != null) scanType = info.scanType
+                        if (info.scanOrder != null) scanOrder = info.scanOrder
+                        if (info.fps != null) videoFps = info.fps
+                    }
+                    videoNalScratch.reset()
+                    collectingVideoHeader = (videoFps == null || scanType == null) && esStart < pktEnd
+                    if (collectingVideoHeader) {
+                        videoNalScratch.write(bytes, esStart, minOf(pktEnd - esStart, 2048))
                     }
                 } else if (!pusi && firstVideoPts90k != null && payloadStart < pktEnd) {
                     videoEsBytesAccumulated += (pktEnd - payloadStart).toLong()
+                    if (collectingVideoHeader && videoNalScratch.size() < 3072) {
+                        val remain = 3072 - videoNalScratch.size()
+                        videoNalScratch.write(bytes, payloadStart, minOf(pktEnd - payloadStart, remain))
+                    }
                 }
             } else if (pid == audioPid && audioPid != null) {
                 if (pusi && payloadStart + 9 <= pktEnd &&
@@ -269,9 +314,12 @@ object StreamMediaMetadataExtractor {
                             firstAudioPts90k = pts
                             audioEsBytesAccumulated = 0L
                             audioEsBytesAtLastPts = 0L
-                        } else if (pts > firstAudioPts90k && (pts - firstAudioPts90k) <= 2_700_000L) {
-                            lastAudioPts90k = pts
-                            audioEsBytesAtLastPts = audioEsBytesAccumulated
+                        } else {
+                            val delta = ptsDiff90k(firstAudioPts90k, pts)
+                            if (delta in 1L..2_700_000L) {
+                                lastAudioPts90k = pts
+                                audioEsBytesAtLastPts = audioEsBytesAccumulated
+                            }
                         }
                     }
                     if (esStart < pktEnd && firstAudioPts90k != null) {
@@ -332,13 +380,35 @@ object StreamMediaMetadataExtractor {
             offset += 188
         }
 
+        if (videoNalScratch.size() > 0 && videoFps == null) {
+            val info = parseVideoParameterSets(videoStreamType, videoNalScratch.toByteArray())
+            if (info.profile != null) {
+                if (videoStreamType == 0x1B) avcProfile = info.profile
+                if (videoStreamType == 0x24) hevcProfile = info.profile
+            }
+            if (info.level != null) {
+                if (videoStreamType == 0x1B) avcLevel = info.level
+                if (videoStreamType == 0x24) hevcLevel = info.level
+            }
+            if (info.bitDepth != null) bitDepthLuma = info.bitDepth
+            if (info.chromaIdc != null) chromaIdc = info.chromaIdc
+            if (info.scanType != null) scanType = info.scanType
+            if (info.scanOrder != null) scanOrder = info.scanOrder
+            if (info.fps != null) videoFps = info.fps
+        }
+
+        // Source-PTS cadence fallback when SPS/VPS VUI omits timing_info (purely derived from stream PTS timestamps)
+        if (videoFps == null && videoPtsSamples.size >= 6) {
+            videoFps = estimateSourceFpsFromPtsTimeline(videoPtsSamples)
+        }
+
         val delayMs = if (firstVideoPts90k != null && firstAudioPts90k != null) {
-            (firstAudioPts90k - firstVideoPts90k) / 90L
+            ptsSignedDiff90k(firstVideoPts90k, firstAudioPts90k) / 90L
         } else null
 
         // Content Bitrate = Video/Audio Elementary Stream payload bytes divided by PTS timeline duration
         val videoContentBitrateBps = if (firstVideoPts90k != null && lastVideoPts90k != null && videoEsBytesAtLastPts > 0L) {
-            val deltaPts90k = lastVideoPts90k - firstVideoPts90k
+            val deltaPts90k = ptsDiff90k(firstVideoPts90k, lastVideoPts90k)
             if (deltaPts90k >= 18_000L) {
                 ((videoEsBytesAtLastPts * 8L * 90_000L) / deltaPts90k).toInt().takeIf { it in 50_000..120_000_000 }
             } else null
@@ -347,7 +417,7 @@ object StreamMediaMetadataExtractor {
         val audioContentBitrateBps = parsedMpegAudioBitrateBps ?: if (
             firstAudioPts90k != null && lastAudioPts90k != null && audioEsBytesAtLastPts > 0L
         ) {
-            val deltaPts90k = lastAudioPts90k - firstAudioPts90k
+            val deltaPts90k = ptsDiff90k(firstAudioPts90k, lastAudioPts90k)
             if (deltaPts90k >= 18_000L) {
                 ((audioEsBytesAtLastPts * 8L * 90_000L) / deltaPts90k).toInt().takeIf { it in 16_000..2_000_000 }
             } else null
@@ -383,10 +453,525 @@ object StreamMediaMetadataExtractor {
             hevcLevelIdc = hevcLevel,
             bitDepthLuma = bitDepthLuma,
             chromaFormatIdc = chromaIdc,
-            videoFrameRateFps = videoFps,
+            videoFrameRateFps = videoFps?.let { snapSourceBroadcastFps(it) },
             videoContentBitrateBps = videoContentBitrateBps,
-            audioContentBitrateBps = audioContentBitrateBps
+            audioContentBitrateBps = audioContentBitrateBps,
+            detectedSubtitleStandards = detectedSubStandards.toList()
         )
+    }
+
+    private data class ParsedVpsSpsInfo(
+        val profile: Int? = null,
+        val level: Int? = null,
+        val bitDepth: Int? = null,
+        val chromaIdc: Int? = null,
+        val scanType: String? = null,
+        val scanOrder: String? = null,
+        val fps: Float? = null
+    )
+
+    private fun parseVideoParameterSets(streamType: Int?, esBytes: ByteArray): ParsedVpsSpsInfo {
+        if (esBytes.size < 6) return ParsedVpsSpsInfo()
+        val nalOffsets = ArrayList<Int>(16)
+        var i = 0
+        while (i + 3 < esBytes.size) {
+            if (esBytes[i] == 0x00.toByte() && esBytes[i + 1] == 0x00.toByte()) {
+                if (esBytes[i + 2] == 0x01.toByte()) {
+                    nalOffsets.add(i + 3)
+                    i += 3
+                    continue
+                } else if (i + 4 < esBytes.size && esBytes[i + 2] == 0x00.toByte() && esBytes[i + 3] == 0x01.toByte()) {
+                    nalOffsets.add(i + 4)
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        if (nalOffsets.isEmpty()) return ParsedVpsSpsInfo()
+
+        var profile: Int? = null
+        var level: Int? = null
+        var bitDepth: Int? = null
+        var chromaIdc: Int? = null
+        var scanType: String? = null
+        var scanOrder: String? = null
+        var fps: Float? = null
+
+        for (idx in nalOffsets.indices) {
+            val start = nalOffsets[idx]
+            val end = if (idx + 1 < nalOffsets.size) {
+                var e = nalOffsets[idx + 1] - 3
+                if (e > start && esBytes[e - 1] == 0x00.toByte()) e--
+                e
+            } else {
+                esBytes.size
+            }
+            if (end <= start + 1) continue
+
+            when (streamType) {
+                0x1B -> {
+                    val nalType = esBytes[start].toInt() and 0x1F
+                    if (nalType == 7) {
+                        val parsed = parseAvcSps(esBytes, start + 1, end)
+                        if (parsed.profile != null) profile = parsed.profile
+                        if (parsed.level != null) level = parsed.level
+                        if (parsed.bitDepth != null) bitDepth = parsed.bitDepth
+                        if (parsed.chromaIdc != null) chromaIdc = parsed.chromaIdc
+                        if (parsed.scanType != null) scanType = parsed.scanType
+                        if (parsed.scanOrder != null) scanOrder = parsed.scanOrder
+                        if (parsed.fps != null) fps = parsed.fps
+                    }
+                }
+                0x24 -> {
+                    val nalType = (esBytes[start].toInt() and 0x7E) ushr 1
+                    if (nalType == 32) {
+                        val vpsFps = parseHevcVpsTiming(esBytes, start + 2, end)
+                        if (vpsFps != null && fps == null) fps = vpsFps
+                    } else if (nalType == 33) {
+                        val parsed = parseHevcSps(esBytes, start + 2, end)
+                        if (parsed.profile != null) profile = parsed.profile
+                        if (parsed.level != null) level = parsed.level
+                        if (parsed.bitDepth != null) bitDepth = parsed.bitDepth
+                        if (parsed.chromaIdc != null) chromaIdc = parsed.chromaIdc
+                        if (parsed.scanType != null) scanType = parsed.scanType
+                        if (parsed.scanOrder != null) scanOrder = parsed.scanOrder
+                        if (parsed.fps != null) fps = parsed.fps
+                    }
+                }
+                0x01, 0x02 -> {
+                    val code = esBytes[start].toInt() and 0xFF
+                    if (code == 0xB3 && start + 5 <= end && fps == null) {
+                        fps = mpeg2FrameRate(esBytes[start + 4].toInt() and 0x0F)
+                    } else if (code == 0xB5 && start + 3 <= end && ((esBytes[start + 1].toInt() and 0xF0) ushr 4) == 1) {
+                        val extByte = esBytes[start + 2].toInt() and 0xFF
+                        val progressiveSeq = (extByte and 0x08) != 0
+                        scanType = if (progressiveSeq) "Progresif (Progressive)" else "Interlaced"
+                        scanOrder = if (progressiveSeq) "Progresif" else "Top Field First"
+                        chromaIdc = (extByte ushr 1) and 0x03
+                        bitDepth = 8
+                    }
+                }
+            }
+        }
+        return ParsedVpsSpsInfo(profile, level, bitDepth, chromaIdc, scanType, scanOrder, fps)
+    }
+
+    private fun parseAvcSps(src: ByteArray, start: Int, end: Int): ParsedVpsSpsInfo {
+        val rbsp = unescapeRbsp(src, start, end)
+        if (rbsp.size < 4) return ParsedVpsSpsInfo()
+        return runCatching {
+            val br = NalBitReader(rbsp)
+            val profileIdc = br.readBits(8)
+            br.skipBits(8) // constraint_set flags
+            val levelIdc = br.readBits(8)
+            br.readUe() // seq_parameter_set_id
+
+            var chromaIdc = 1
+            var bitDepth = 8
+            if (profileIdc in intArrayOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)) {
+                chromaIdc = br.readUe()
+                if (chromaIdc == 3) {
+                    br.skipBits(1) // separate_colour_plane_flag
+                }
+                bitDepth = 8 + br.readUe()
+                br.readUe() // bit_depth_chroma_minus8
+                br.skipBits(1) // qpprime_y_zero_transform_bypass_flag
+                val seqScalingPresent = br.readBit()
+                if (seqScalingPresent == 1) {
+                    val count = if (chromaIdc != 3) 8 else 12
+                    for (k in 0 until count) {
+                        if (br.readBit() == 1) {
+                            skipAvcScalingList(br, if (k < 6) 16 else 64)
+                        }
+                    }
+                }
+            }
+
+            br.readUe() // log2_max_frame_num_minus4
+            val picOrderCntType = br.readUe()
+            if (picOrderCntType == 0) {
+                br.readUe() // log2_max_pic_order_cnt_lsb_minus4
+            } else if (picOrderCntType == 1) {
+                br.skipBits(1) // delta_pic_order_always_zero_flag
+                br.readSe() // offset_for_non_ref_pic
+                br.readSe() // offset_for_top_to_bottom_field
+                val numRef = br.readUe().coerceAtMost(255)
+                repeat(numRef) { br.readSe() }
+            }
+            br.readUe() // max_num_ref_frames
+            br.skipBits(1) // gaps_in_frame_num_value_allowed_flag
+            br.readUe() // pic_width_in_mbs_minus1
+            br.readUe() // pic_height_in_map_units_minus1
+
+            val frameMbsOnlyFlag = br.readBit()
+            var mbaff = 0
+            if (frameMbsOnlyFlag == 0) {
+                mbaff = br.readBit()
+            }
+            val scanType = if (frameMbsOnlyFlag == 1) "Progresif (Progressive)" else "Interlaced"
+            val scanOrder = when {
+                frameMbsOnlyFlag == 1 -> "Progresif"
+                mbaff == 1 -> "MBAFF (Interlaced)"
+                else -> "PAFF / Top Field First"
+            }
+
+            br.skipBits(1) // direct_8x8_inference_flag
+            if (br.readBit() == 1) { // frame_cropping_flag
+                br.readUe(); br.readUe(); br.readUe(); br.readUe()
+            }
+
+            var fps: Float? = null
+            if (br.hasMoreBits() && br.readBit() == 1) { // vui_parameters_present_flag
+                if (br.readBit() == 1) { // aspect_ratio_info_present_flag
+                    val aspectIdc = br.readBits(8)
+                    if (aspectIdc == 255) br.skipBits(32)
+                }
+                if (br.readBit() == 1) br.skipBits(1) // overscan_info_present_flag
+                if (br.readBit() == 1) { // video_signal_type_present_flag
+                    br.skipBits(4)
+                    if (br.readBit() == 1) br.skipBits(24) // colour_description_present_flag
+                }
+                if (br.readBit() == 1) { // chroma_loc_info_present_flag
+                    br.readUe(); br.readUe()
+                }
+                if (br.hasMoreBits() && br.readBit() == 1) { // timing_info_present_flag
+                    val numUnitsInTick = br.readLongBits(32)
+                    val timeScale = br.readLongBits(32)
+                    if (numUnitsInTick > 0L && timeScale > 0L) {
+                        val rawFps = (timeScale.toDouble() / (2.0 * numUnitsInTick.toDouble())).toFloat()
+                        if (rawFps in 10f..120f) {
+                            fps = snapSourceBroadcastFps(rawFps)
+                        }
+                    }
+                }
+            }
+            ParsedVpsSpsInfo(
+                profile = profileIdc,
+                level = levelIdc,
+                bitDepth = bitDepth,
+                chromaIdc = chromaIdc,
+                scanType = scanType,
+                scanOrder = scanOrder,
+                fps = fps
+            )
+        }.getOrElse { ParsedVpsSpsInfo() }
+    }
+
+    private fun parseHevcVpsTiming(src: ByteArray, start: Int, end: Int): Float? {
+        val rbsp = unescapeRbsp(src, start, end)
+        if (rbsp.size < 16) return null
+        return runCatching {
+            val br = NalBitReader(rbsp)
+            br.skipBits(12) // vps_video_parameter_set_id(4), base_layer_internal(1), available(1), max_layers_minus1(6)
+            val maxSubLayersMinus1 = br.readBits(3)
+            br.skipBits(17) // temporal_id_nesting(1) + reserved(16)
+            skipHevcProfileTierLevel(br, maxSubLayersMinus1)
+            val subLayerOrdering = br.readBit()
+            val startLayer = if (subLayerOrdering == 1) 0 else maxSubLayersMinus1
+            for (k in startLayer..maxSubLayersMinus1) {
+                br.readUe(); br.readUe(); br.readUe()
+            }
+            val maxLayerId = br.readBits(6)
+            val numLayerSetsMinus1 = br.readUe().coerceAtMost(64)
+            for (k in 1..numLayerSetsMinus1) {
+                br.skipBits(maxLayerId + 1)
+            }
+            if (br.hasMoreBits() && br.readBit() == 1) { // vps_timing_info_present_flag
+                val numUnits = br.readLongBits(32)
+                val timeScale = br.readLongBits(32)
+                if (numUnits > 0L && timeScale > 0L) {
+                    val raw = (timeScale.toDouble() / numUnits.toDouble()).toFloat()
+                    if (raw in 10f..120f) return snapSourceBroadcastFps(raw)
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun parseHevcSps(src: ByteArray, start: Int, end: Int): ParsedVpsSpsInfo {
+        val rbsp = unescapeRbsp(src, start, end)
+        if (rbsp.size < 12) return ParsedVpsSpsInfo()
+        return runCatching {
+            val br = NalBitReader(rbsp)
+            br.skipBits(4) // sps_video_parameter_set_id
+            val maxSubLayersMinus1 = br.readBits(3)
+            br.skipBits(1) // sps_temporal_id_nesting_flag
+            val (profileIdc, levelIdc, interlacedFlag, progressiveFlag) = skipHevcProfileTierLevel(br, maxSubLayersMinus1)
+            br.readUe() // sps_seq_parameter_set_id
+            val chromaIdc = br.readUe()
+            if (chromaIdc == 3) br.skipBits(1)
+            br.readUe() // pic_width_in_luma_samples
+            br.readUe() // pic_height_in_luma_samples
+            if (br.readBit() == 1) { // conformance_window_flag
+                br.readUe(); br.readUe(); br.readUe(); br.readUe()
+            }
+            val bitDepth = 8 + br.readUe()
+            br.readUe() // bit_depth_chroma_minus8
+            val log2MaxPicOrderCntLsbMinus4 = br.readUe()
+            val subLayerOrdering = br.readBit()
+            val startLayer = if (subLayerOrdering == 1) 0 else maxSubLayersMinus1
+            for (k in startLayer..maxSubLayersMinus1) {
+                br.readUe(); br.readUe(); br.readUe()
+            }
+            br.readUe(); br.readUe(); br.readUe(); br.readUe(); br.readUe(); br.readUe()
+            if (br.readBit() == 1 && br.readBit() == 1) { // scaling_list_enabled && scaling_list_data_present
+                skipHevcScalingListData(br)
+            }
+            br.skipBits(2) // amp_enabled, sample_adaptive_offset_enabled
+            if (br.readBit() == 1) { // pcm_enabled_flag
+                br.skipBits(8)
+                br.readUe(); br.readUe(); br.skipBits(1)
+            }
+            val numShortTermRps = br.readUe().coerceAtMost(64)
+            skipHevcShortTermRpsList(br, numShortTermRps)
+            if (br.readBit() == 1) { // long_term_ref_pics_present_flag
+                val nLong = br.readUe().coerceAtMost(32)
+                repeat(nLong) {
+                    br.skipBits(log2MaxPicOrderCntLsbMinus4 + 4 + 1)
+                }
+            }
+            br.skipBits(2) // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
+
+            var fps: Float? = null
+            if (br.hasMoreBits() && br.readBit() == 1) { // vui_parameters_present_flag
+                if (br.readBit() == 1) {
+                    val aspectIdc = br.readBits(8)
+                    if (aspectIdc == 255) br.skipBits(32)
+                }
+                if (br.readBit() == 1) br.skipBits(1)
+                if (br.readBit() == 1) {
+                    br.skipBits(4)
+                    if (br.readBit() == 1) br.skipBits(24)
+                }
+                if (br.readBit() == 1) {
+                    br.readUe(); br.readUe()
+                }
+                br.skipBits(3) // neutral_chroma_indication, field_seq, frame_field_info_present
+                if (br.readBit() == 1) { // default_display_window_flag
+                    br.readUe(); br.readUe(); br.readUe(); br.readUe()
+                }
+                if (br.hasMoreBits() && br.readBit() == 1) { // vui_timing_info_present_flag
+                    val numUnits = br.readLongBits(32)
+                    val timeScale = br.readLongBits(32)
+                    if (numUnits > 0L && timeScale > 0L) {
+                        val raw = (timeScale.toDouble() / numUnits.toDouble()).toFloat()
+                        if (raw in 10f..120f) fps = snapSourceBroadcastFps(raw)
+                    }
+                }
+            }
+            val scanType = when {
+                interlacedFlag == 1 && progressiveFlag == 0 -> "Interlaced"
+                progressiveFlag == 1 -> "Progresif (Progressive)"
+                else -> null
+            }
+            val scanOrder = when {
+                interlacedFlag == 1 && progressiveFlag == 0 -> "Field Interlaced"
+                progressiveFlag == 1 -> "Progresif"
+                else -> null
+            }
+            ParsedVpsSpsInfo(
+                profile = profileIdc,
+                level = levelIdc,
+                bitDepth = bitDepth,
+                chromaIdc = chromaIdc,
+                scanType = scanType,
+                scanOrder = scanOrder,
+                fps = fps
+            )
+        }.getOrElse { ParsedVpsSpsInfo() }
+    }
+
+    private data class HevcPtlResult(
+        val profileIdc: Int,
+        val levelIdc: Int,
+        val interlacedSourceFlag: Int,
+        val progressiveSourceFlag: Int
+    )
+
+    private fun skipHevcProfileTierLevel(br: NalBitReader, maxSubLayersMinus1: Int): HevcPtlResult {
+        br.skipBits(3) // profile_space(2), tier_flag(1)
+        val profileIdc = br.readBits(5)
+        br.skipBits(32) // general_profile_compatibility_flags
+        val progressiveSourceFlag = br.readBit()
+        val interlacedSourceFlag = br.readBit()
+        br.skipBits(46) // rest of 48-bit general constraint flags
+        val levelIdc = br.readBits(8)
+        val subProfilePresent = BooleanArray(maxSubLayersMinus1)
+        val subLevelPresent = BooleanArray(maxSubLayersMinus1)
+        for (i in 0 until maxSubLayersMinus1) {
+            subProfilePresent[i] = br.readBit() == 1
+            subLevelPresent[i] = br.readBit() == 1
+        }
+        if (maxSubLayersMinus1 > 0) {
+            for (i in maxSubLayersMinus1 until 8) {
+                br.skipBits(2)
+            }
+        }
+        for (i in 0 until maxSubLayersMinus1) {
+            if (subProfilePresent[i]) br.skipBits(88)
+            if (subLevelPresent[i]) br.skipBits(8)
+        }
+        return HevcPtlResult(profileIdc, levelIdc, interlacedSourceFlag, progressiveSourceFlag)
+    }
+
+    private fun skipHevcScalingListData(br: NalBitReader) {
+        for (sizeId in 0 until 4) {
+            val matrixCount = if (sizeId == 3) 2 else 6
+            for (matrixId in 0 until matrixCount) {
+                if (br.readBit() == 0) {
+                    br.readUe()
+                } else {
+                    val coefNum = minOf(64, 1 shl (4 + (sizeId shl 1)))
+                    if (sizeId > 1) br.readSe()
+                    repeat(coefNum) { br.readSe() }
+                }
+            }
+        }
+    }
+
+    private fun skipHevcShortTermRpsList(br: NalBitReader, numShortTermRps: Int) {
+        var prevDeltaCount = 0
+        for (stRpsIdx in 0 until numShortTermRps) {
+            val interRefPicSetPredictionFlag = if (stRpsIdx != 0) br.readBit() else 0
+            if (interRefPicSetPredictionFlag == 1) {
+                if (stRpsIdx == numShortTermRps) br.readUe()
+                br.skipBits(1)
+                br.readUe()
+                var nextCount = 0
+                for (j in 0..prevDeltaCount) {
+                    val used = br.readBit()
+                    val useDelta = if (used == 0) br.readBit() else 1
+                    if (used == 1 || useDelta == 1) nextCount++
+                }
+                prevDeltaCount = nextCount
+            } else {
+                val numNeg = br.readUe().coerceAtMost(32)
+                val numPos = br.readUe().coerceAtMost(32)
+                repeat(numNeg) { br.readUe(); br.skipBits(1) }
+                repeat(numPos) { br.readUe(); br.skipBits(1) }
+                prevDeltaCount = numNeg + numPos
+            }
+        }
+    }
+
+    private fun skipAvcScalingList(br: NalBitReader, size: Int) {
+        var lastScale = 8
+        var nextScale = 8
+        for (j in 0 until size) {
+            if (nextScale != 0) {
+                val delta = br.readSe()
+                nextScale = (lastScale + delta + 256) % 256
+            }
+            lastScale = if (nextScale == 0) lastScale else nextScale
+        }
+    }
+
+    private fun unescapeRbsp(src: ByteArray, start: Int, end: Int): ByteArray {
+        val out = ByteArray(end - start)
+        var outLen = 0
+        var zeros = 0
+        for (i in start until end) {
+            val b = src[i].toInt() and 0xFF
+            if (zeros == 2 && b == 0x03) {
+                zeros = 0
+                continue
+            }
+            zeros = if (b == 0) zeros + 1 else 0
+            out[outLen++] = b.toByte()
+        }
+        return if (outLen == out.size) out else out.copyOf(outLen)
+    }
+
+    private class NalBitReader(private val data: ByteArray) {
+        private var byteOffset = 0
+        private var bitOffset = 0
+
+        fun hasMoreBits(): Boolean = byteOffset < data.size
+
+        fun readBit(): Int {
+            if (byteOffset >= data.size) throw IndexOutOfBoundsException("EOF RBSP")
+            val v = (data[byteOffset].toInt() ushr (7 - bitOffset)) and 1
+            bitOffset++
+            if (bitOffset == 8) {
+                bitOffset = 0
+                byteOffset++
+            }
+            return v
+        }
+
+        fun readBits(count: Int): Int {
+            var res = 0
+            repeat(count) {
+                res = (res shl 1) or readBit()
+            }
+            return res
+        }
+
+        fun readLongBits(count: Int): Long {
+            var res = 0L
+            repeat(count) {
+                res = (res shl 1) or readBit().toLong()
+            }
+            return res
+        }
+
+        fun skipBits(count: Int) {
+            val totalBits = byteOffset * 8 + bitOffset + count
+            byteOffset = totalBits / 8
+            bitOffset = totalBits % 8
+        }
+
+        fun readUe(): Int {
+            var leadingZeros = 0
+            while (readBit() == 0 && leadingZeros < 31) {
+                leadingZeros++
+            }
+            return if (leadingZeros == 0) 0 else ((1 shl leadingZeros) - 1 + readBits(leadingZeros))
+        }
+
+        fun readSe(): Int {
+            val codeNum = readUe()
+            val sign = if ((codeNum and 1) == 1) 1 else -1
+            return sign * ((codeNum + 1) ushr 1)
+        }
+    }
+
+    private fun estimateSourceFpsFromPtsTimeline(samples: List<Long>): Float? {
+        if (samples.size < 6) return null
+        // Sort PTS samples mod-safe to neutralize B-frame reordering just like mpegts.js
+        val base = samples.first()
+        val relative = samples.map { ptsDiff90k(base, it) }.distinct().sorted()
+        if (relative.size < 5) return null
+        val deltas = ArrayList<Long>(relative.size)
+        for (i in 1 until relative.size) {
+            val d = relative[i] - relative[i - 1]
+            if (d in 1_000L..6_000L) {
+                deltas.add(d)
+            }
+        }
+        if (deltas.size < 4) return null
+        deltas.sort()
+        val medianDelta = deltas[deltas.size / 2]
+        if (medianDelta <= 0L) return null
+        val rawFps = (90_000.0 / medianDelta.toDouble()).toFloat()
+        if (rawFps !in 14f..120f) return null
+        return snapSourceBroadcastFps(rawFps)
+    }
+
+    private fun ptsDiff90k(earlier: Long, later: Long): Long {
+        val diff = later - earlier
+        return if (diff >= 0L) diff else (diff + 0x200000000L)
+    }
+
+    private fun ptsSignedDiff90k(ref: Long, target: Long): Long {
+        val raw = target - ref
+        val wrap = 0x200000000L
+        return when {
+            raw > wrap / 2L -> raw - wrap
+            raw < -wrap / 2L -> raw + wrap
+            else -> raw
+        }
     }
 
     private fun mpegAudioBitrateKbps(verBits: Int, layerBits: Int, brIdx: Int): Int? {

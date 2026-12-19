@@ -57,7 +57,8 @@ data class ChannelEntity(
     val referer: String,
     val extraHeadersJson: String,
     val isFavorite: Boolean,
-    val preferredDecoder: String?
+    val preferredDecoder: String?,
+    val hasExplicitChNumber: Boolean = false
 ) {
     fun toDomain() = Channel(
         id = id,
@@ -78,7 +79,8 @@ data class ChannelEntity(
         referer = referer,
         extraHeadersJson = extraHeadersJson,
         isFavorite = isFavorite,
-        preferredDecoder = preferredDecoder
+        preferredDecoder = preferredDecoder,
+        hasExplicitChNumber = hasExplicitChNumber
     )
 
     companion object {
@@ -101,7 +103,8 @@ data class ChannelEntity(
             referer = c.referer,
             extraHeadersJson = c.extraHeadersJson,
             isFavorite = c.isFavorite,
-            preferredDecoder = c.preferredDecoder
+            preferredDecoder = c.preferredDecoder,
+            hasExplicitChNumber = c.hasExplicitChNumber
         )
     }
 }

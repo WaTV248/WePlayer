@@ -24,6 +24,166 @@ data class FastPathHint(
     val protocolLabel: String
 )
 
+enum class HttpTransportMode {
+    OKHTTP_DEFAULT,
+    DEFAULT_HTTP_URL_CONNECTION,
+    OKHTTP_HTTP_1_1
+}
+
+data class HttpRetryPlan(
+    val nextAttempt: Int,
+    val transportMode: HttpTransportMode,
+    val resolved: ResolvedStream,
+    val forceNoCookies: Boolean
+)
+
+object HttpRetryStrategy {
+    val RETRYABLE_HTTP_CODES = setOf(400, 401, 403, 406)
+    val TERMINAL_CLIENT_HTTP_CODES = setOf(401, 403, 404, 410, 451)
+    const val MAX_RETRY_ATTEMPTS = 4
+    const val VLC_UA = "VLC/3.0.20 LibVLC/3.0.20"
+    const val LAVF_UA = "Lavf/60.16.100"
+    const val DALVIK_UA = "Dalvik/2.1.0 (Linux; U; Android 13)"
+
+    fun isFastFailLoadPolicyHttpCode(responseCode: Int): Boolean {
+        return responseCode in TERMINAL_CLIENT_HTTP_CODES || responseCode == 400 || responseCode == 406
+    }
+
+    fun shouldAutoReconnectOnError(
+        isLiveStream: Boolean,
+        httpCode: Int?,
+        hasReachedReadyThisLoad: Boolean,
+        activeAutoReconnectCount: Int,
+        maxAutoReconnect: Int
+    ): Boolean {
+        if (!isLiveStream || activeAutoReconnectCount >= maxAutoReconnect) return false
+        if (httpCode != null && httpCode in TERMINAL_CLIENT_HTTP_CODES) {
+            return hasReachedReadyThisLoad && activeAutoReconnectCount == 0
+        }
+        return true
+    }
+
+    fun nextPlanForHttpError(
+        httpCode: Int?,
+        currentRetryAttempt: Int,
+        channel: Channel,
+        resolved: ResolvedStream
+    ): HttpRetryPlan? {
+        if (httpCode == null || httpCode !in RETRYABLE_HTTP_CODES) return null
+        if (currentRetryAttempt >= MAX_RETRY_ATTEMPTS) return null
+
+        val nextAttempt = currentRetryAttempt + 1
+        val canonicalBase = StreamResolver.buildHeaders(channel, resolved.originalUrl)
+        val hasExplicitUa = channel.userAgent.isNotBlank()
+        val hasExplicitOrigin = StreamResolver.hasExplicitOriginHeader(channel)
+
+        fun headersWith(
+            userAgent: String,
+            includeCookies: Boolean,
+            keepSynthesizedOrigin: Boolean = true
+        ): Map<String, String> {
+            val out = LinkedHashMap<String, String>()
+            canonicalBase.forEach { (k, v) ->
+                when {
+                    k.equals("User-Agent", ignoreCase = true) -> Unit
+                    !includeCookies && k.equals("Cookie", ignoreCase = true) -> Unit
+                    !keepSynthesizedOrigin && !hasExplicitOrigin && k.equals("Origin", ignoreCase = true) -> Unit
+                    else -> out[k] = v
+                }
+            }
+            out["User-Agent"] = userAgent
+            if (!out.containsKey("Accept")) {
+                out["Accept"] = "*/*"
+            }
+            return out
+        }
+
+        val isAmbiguousPhp = resolved.originalUrl.contains(".php", ignoreCase = true)
+
+        return if (hasExplicitUa) {
+            when (nextAttempt) {
+                1 -> HttpRetryPlan(
+                    nextAttempt = 1,
+                    transportMode = HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        headers = headersWith(channel.userAgent, includeCookies = true)
+                    ),
+                    forceNoCookies = false
+                )
+                2 -> HttpRetryPlan(
+                    nextAttempt = 2,
+                    transportMode = HttpTransportMode.OKHTTP_HTTP_1_1,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        headers = headersWith(channel.userAgent, includeCookies = false)
+                    ),
+                    forceNoCookies = true
+                )
+                3 -> HttpRetryPlan(
+                    nextAttempt = 3,
+                    transportMode = HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        headers = headersWith(VLC_UA, includeCookies = false)
+                    ),
+                    forceNoCookies = true
+                )
+                else -> HttpRetryPlan(
+                    nextAttempt = 4,
+                    transportMode = HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        mimeType = if (isAmbiguousPhp) null else resolved.mimeType,
+                        headers = headersWith(LAVF_UA, includeCookies = false, keepSynthesizedOrigin = false)
+                    ),
+                    forceNoCookies = true
+                )
+            }
+        } else {
+            when (nextAttempt) {
+                1 -> HttpRetryPlan(
+                    nextAttempt = 1,
+                    transportMode = HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        headers = headersWith(StreamResolver.DEFAULT_BROWSER_UA, includeCookies = true)
+                    ),
+                    forceNoCookies = false
+                )
+                2 -> HttpRetryPlan(
+                    nextAttempt = 2,
+                    transportMode = HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        headers = headersWith(VLC_UA, includeCookies = true)
+                    ),
+                    forceNoCookies = false
+                )
+                3 -> HttpRetryPlan(
+                    nextAttempt = 3,
+                    transportMode = HttpTransportMode.OKHTTP_HTTP_1_1,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        headers = headersWith(LAVF_UA, includeCookies = false)
+                    ),
+                    forceNoCookies = true
+                )
+                else -> HttpRetryPlan(
+                    nextAttempt = 4,
+                    transportMode = HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION,
+                    resolved = resolved.copy(
+                        resolvedUrl = resolved.originalUrl,
+                        mimeType = if (isAmbiguousPhp) null else resolved.mimeType,
+                        headers = headersWith(DALVIK_UA, includeCookies = false, keepSynthesizedOrigin = false)
+                    ),
+                    forceNoCookies = true
+                )
+            }
+        }
+    }
+}
+
 object StreamResolver {
 
     const val DEFAULT_BROWSER_UA =
@@ -141,10 +301,20 @@ object StreamResolver {
         }
 
         runCatching {
-            val reqBuilder = Request.Builder().url(rawUrl)
-            headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-            client.newCall(reqBuilder.get().build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
+            fun executeProbe(probeClient: OkHttpClient): okhttp3.Response {
+                val reqBuilder = Request.Builder().url(rawUrl)
+                headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+                return probeClient.newCall(reqBuilder.get().build()).execute()
+            }
+
+            var resp = executeProbe(client)
+            if (!resp.isSuccessful && resp.code in HttpRetryStrategy.RETRYABLE_HTTP_CODES) {
+                resp.close()
+                resp = executeProbe(HttpNetworkHelper.buildHttp11Client(client))
+            }
+
+            resp.use { finalResp ->
+                if (!finalResp.isSuccessful) {
                     return@runCatching ResolvedStream(
                         resolvedUrl = rawUrl,
                         originalUrl = rawUrl,
@@ -153,9 +323,9 @@ object StreamResolver {
                         headers = headers
                     )
                 }
-                val finalUrl = sanitizeStreamUrl(resp.request.url.toString())
-                val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                val source = resp.body?.source()
+                val finalUrl = sanitizeStreamUrl(finalResp.request.url.toString())
+                val contentType = finalResp.header("Content-Type").orEmpty().lowercase()
+                val source = finalResp.body?.source()
                 val peekBytes = if (source != null) {
                     source.request(1024)
                     val len = minOf(source.buffer.size, 1024L).toInt()
@@ -264,6 +434,13 @@ object StreamResolver {
             }
         }
         return rawMap
+    }
+
+    fun hasExplicitOriginHeader(channel: Channel): Boolean {
+        if (channel.extraHeadersJson.isBlank()) return false
+        return M3uParser.parseFlatJsonHeaders(channel.extraHeadersJson).keys.any {
+            it.equals("Origin", ignoreCase = true) || it.equals("http-origin", ignoreCase = true)
+        }
     }
 
     private fun putCanonicalHeader(map: MutableMap<String, String>, rawKey: String, rawValue: String) {

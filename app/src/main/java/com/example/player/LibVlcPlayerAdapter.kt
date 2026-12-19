@@ -52,6 +52,17 @@ class LibVlcPlayerAdapter(
     private var currentMuted: Boolean = false
     private var lastWidth: Int = 0
     private var lastHeight: Int = 0
+    private var lastStartedUrl: String = ""
+    private var lastStartedHeaders: Map<String, String> = emptyMap()
+    private var lastStartedAccel: DecoderAccelerationMode = DecoderAccelerationMode.AUTO
+    private var lastStartedDeinterlace: DeinterlaceMode = DeinterlaceMode.AUTO
+    private var lastStartedBuffer: StreamBufferSizeMode = StreamBufferSizeMode.DEFAULT
+    private var lastStartedBuiltInHw: Boolean = true
+    private var didAttemptSwFallbackForUrl: Boolean = false
+    private var hasAttachedViewsToCurrentPlayer: Boolean = false
+    private var voutFreezeCheckRunnable: Runnable? = null
+    private var lastVlcProgressAtMs: Long = 0L
+    private var lastVlcMediaTimeMs: Long = -1L
 
     fun start(
         url: String,
@@ -61,15 +72,25 @@ class LibVlcPlayerAdapter(
         bufferMode: StreamBufferSizeMode,
         useDeviceBuiltInHardware: Boolean,
         aspectRatio: AspectRatioMode,
-        isLiveStream: Boolean
+        isLiveStream: Boolean,
+        forceSoftwareFallback: Boolean = false
     ) {
-        stopAndRelease(detachViewOnly = false)
+        stopAndRelease(detachViewOnly = true)
+        if (!forceSoftwareFallback) {
+            didAttemptSwFallbackForUrl = false
+        }
+        lastStartedUrl = url
+        lastStartedHeaders = headers
+        lastStartedAccel = accelMode
+        lastStartedDeinterlace = deinterlaceMode
+        lastStartedBuffer = bufferMode
+        lastStartedBuiltInHw = useDeviceBuiltInHardware
         currentAspectRatio = aspectRatio
         currentIsLive = isLiveStream
 
-        val useHw = useDeviceBuiltInHardware || accelMode != DecoderAccelerationMode.SOFTWARE
+        val useHw = resolveUseHardware(accelMode, useDeviceBuiltInHardware, forceSoftwareFallback)
         currentUseHw = useHw
-        val cachingMs = bufferMode.playbackMs.coerceIn(1000, 6000)
+        val cachingMs = resolveCachingMs(bufferMode)
         val userAgent = headers.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value
@@ -81,42 +102,32 @@ class LibVlcPlayerAdapter(
             ?.takeIf { it.isNotBlank() }
             .orEmpty()
 
-        val options = arrayListOf(
-            "--network-caching=$cachingMs",
-            "--live-caching=$cachingMs",
-            "--http-reconnect",
-            "--clock-jitter=0",
-            "--clock-synchro=0",
-            "--http-user-agent=$userAgent",
-            "--aout=opensles"
-        ).apply {
-            when (deinterlaceMode) {
-                DeinterlaceMode.OFF -> add("--deinterlace=0")
-                DeinterlaceMode.ON -> {
-                    add("--deinterlace=1")
-                    add("--deinterlace-mode=yadif2x")
-                }
-                DeinterlaceMode.AUTO -> {
-                    add("--deinterlace=-1")
-                    add("--deinterlace-mode=yadif2x")
-                }
-            }
-            if (useHw) {
-                add("--codec=mediacodec_ndk,mediacodec_jni,all")
-            } else {
-                add("--codec=avcodec,all")
-            }
-        }
+        val options = ArrayList(
+            buildLibVlcOptions(
+                cachingMs = cachingMs,
+                userAgent = userAgent,
+                deinterlaceMode = deinterlaceMode,
+                useHw = useHw
+            )
+        )
 
         val vlc = LibVLC(context, options)
         val player = VlcMediaPlayer(vlc)
         libVlc = vlc
         vlcPlayer = player
+        hasAttachedViewsToCurrentPlayer = false
 
+        val isEmulator = PlaybackSyncPolicy.isEmulatorEnvironment()
         val media = Media(vlc, Uri.parse(url)).apply {
-            setHWDecoderEnabled(useHw, useHw && accelMode == DecoderAccelerationMode.HARDWARE_PLUS)
+            setHWDecoderEnabled(useHw, useHw && !isEmulator && accelMode == DecoderAccelerationMode.HARDWARE_PLUS)
             addOption(":network-caching=$cachingMs")
             addOption(":live-caching=$cachingMs")
+            addOption(":file-caching=$cachingMs")
+            addOption(":clock-jitter=500")
+            addOption(":clock-synchro=-1")
+            addOption(":audio-desync=0")
+            addOption(":no-audio-time-stretch")
+            addOption(":avcodec-error-resilience=1")
             addOption(":http-user-agent=$userAgent")
             if (referer.isNotBlank()) {
                 addOption(":http-referrer=$referer")
@@ -136,16 +147,28 @@ class LibVlcPlayerAdapter(
                         }
                     }
                     VlcMediaPlayer.Event.Playing -> {
+                        lastVlcProgressAtMs = android.os.SystemClock.elapsedRealtime()
+                        lastVlcMediaTimeMs = runCatching { player.time }.getOrDefault(-1L)
                         onBufferingChanged(false, 100)
                         onPlayingChanged(true)
                         if (currentMuted) player.volume = 0 else player.volume = 100
                         applyAspectRatio(aspectRatio)
                         emitTelemetrySnapshot(player)
+                        scheduleVoutFreezeCheck(player)
+                    }
+                    VlcMediaPlayer.Event.TimeChanged -> {
+                        val t = event.timeChanged
+                        if (t != lastVlcMediaTimeMs) {
+                            lastVlcMediaTimeMs = t
+                            lastVlcProgressAtMs = android.os.SystemClock.elapsedRealtime()
+                        }
                     }
                     VlcMediaPlayer.Event.Paused -> {
+                        cancelVoutFreezeCheck()
                         onPlayingChanged(false)
                     }
                     VlcMediaPlayer.Event.Stopped -> {
+                        cancelVoutFreezeCheck()
                         onPlayingChanged(false)
                     }
                     VlcMediaPlayer.Event.Vout,
@@ -154,11 +177,28 @@ class LibVlcPlayerAdapter(
                         emitTelemetrySnapshot(player)
                     }
                     VlcMediaPlayer.Event.EncounteredError -> {
+                        cancelVoutFreezeCheck()
+                        if (useHw && !didAttemptSwFallbackForUrl && lastStartedUrl.isNotBlank()) {
+                            didAttemptSwFallbackForUrl = true
+                            start(
+                                url = lastStartedUrl,
+                                headers = lastStartedHeaders,
+                                accelMode = DecoderAccelerationMode.SOFTWARE,
+                                deinterlaceMode = lastStartedDeinterlace,
+                                bufferMode = lastStartedBuffer,
+                                useDeviceBuiltInHardware = false,
+                                aspectRatio = currentAspectRatio,
+                                isLiveStream = currentIsLive,
+                                forceSoftwareFallback = true
+                            )
+                            return@post
+                        }
                         onBufferingChanged(false, null)
                         onPlayingChanged(false)
                         onError("LibVLC gagal memutar stream ini")
                     }
                     VlcMediaPlayer.Event.EndReached -> {
+                        cancelVoutFreezeCheck()
                         onPlayingChanged(false)
                         onEndReached()
                     }
@@ -170,6 +210,7 @@ class LibVlcPlayerAdapter(
         attachedLayout?.let { layout ->
             runCatching {
                 player.attachViews(layout, null, true, false)
+                hasAttachedViewsToCurrentPlayer = true
                 applyScaleTypeToPlayer(player, currentAspectRatio)
             }
         }
@@ -177,6 +218,47 @@ class LibVlcPlayerAdapter(
         player.media = media
         media.release()
         player.play()
+    }
+
+    private fun scheduleVoutFreezeCheck(player: VlcMediaPlayer) {
+        cancelVoutFreezeCheck()
+        val check = object : Runnable {
+            override fun run() {
+                if (vlcPlayer !== player || !player.isPlaying) return
+                val now = android.os.SystemClock.elapsedRealtime()
+                val hasVideoTracks = runCatching { (player.videoTracks?.size ?: 0) > 0 }.getOrDefault(false)
+                val stalledNoVout = hasVideoTracks && (lastWidth <= 0 || lastHeight <= 0)
+                val stalledMidStream = lastVlcProgressAtMs > 0L && (now - lastVlcProgressAtMs) > 6_000L
+                if (stalledNoVout || stalledMidStream) {
+                    if (currentUseHw && !didAttemptSwFallbackForUrl && lastStartedUrl.isNotBlank()) {
+                        didAttemptSwFallbackForUrl = true
+                        start(
+                            url = lastStartedUrl,
+                            headers = lastStartedHeaders,
+                            accelMode = DecoderAccelerationMode.SOFTWARE,
+                            deinterlaceMode = lastStartedDeinterlace,
+                            bufferMode = lastStartedBuffer,
+                            useDeviceBuiltInHardware = false,
+                            aspectRatio = currentAspectRatio,
+                            isLiveStream = currentIsLive,
+                            forceSoftwareFallback = true
+                        )
+                    } else {
+                        onError("Aliran LibVLC tersendat / membeku")
+                    }
+                    return
+                }
+                voutFreezeCheckRunnable = this
+                mainHandler.postDelayed(this, 3_500L)
+            }
+        }
+        voutFreezeCheckRunnable = check
+        mainHandler.postDelayed(check, 4_500L)
+    }
+
+    private fun cancelVoutFreezeCheck() {
+        voutFreezeCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        voutFreezeCheckRunnable = null
     }
 
     private fun VlcMediaPlayer.videoTrackCallbackCompatibility() {
@@ -191,22 +273,34 @@ class LibVlcPlayerAdapter(
         if (layout == null) {
             if (attachedLayout != null && player != null) {
                 runCatching { player.detachViews() }
+                hasAttachedViewsToCurrentPlayer = false
             }
             attachedLayout = null
             return
         }
-        if (attachedLayout === layout && player != null) {
+        if (attachedLayout === layout && player != null && hasAttachedViewsToCurrentPlayer) {
             applyScaleTypeToPlayer(player, aspectRatio)
             return
         }
-        if (attachedLayout != null && player != null) {
+        if (attachedLayout != null && attachedLayout !== layout && player != null && hasAttachedViewsToCurrentPlayer) {
             runCatching { player.detachViews() }
+            hasAttachedViewsToCurrentPlayer = false
         }
         attachedLayout = layout
         if (player != null) {
+            val wasPlayingWithoutVout = !hasAttachedViewsToCurrentPlayer && runCatching { player.isPlaying }.getOrDefault(false)
             runCatching {
                 player.attachViews(layout, null, true, false)
+                hasAttachedViewsToCurrentPlayer = true
+                player.setVideoTrackEnabled(true)
                 applyScaleTypeToPlayer(player, aspectRatio)
+                if (wasPlayingWithoutVout) {
+                    val activeTrack = runCatching { player.videoTrack }.getOrDefault(-1)
+                    if (activeTrack >= 0) {
+                        player.setVideoTrack(-1)
+                        player.setVideoTrack(activeTrack)
+                    }
+                }
             }
         }
     }
@@ -362,14 +456,27 @@ class LibVlcPlayerAdapter(
                     val mt = mediaTextTracks.firstOrNull { it.id == desc.id } ?: mediaTextTracks.getOrNull(idx)
                     val name = desc.name.orEmpty().ifBlank { mt?.language?.uppercase() ?: "Subtitel ${idx + 1}" }
                     val codecText = mt?.codec?.toString().orEmpty()
-                    val isTtx = name.contains("teletext", true) || codecText.contains("telx", true)
+                    val lower = (name + " " + codecText).lowercase()
+                    val isTtx = lower.contains("teletext") || lower.contains("telx")
+                    val stdTag = when {
+                        isTtx -> "Teletext"
+                        lower.contains("dvbs") || lower.contains("dvb") -> "DVB Subtitle"
+                        lower.contains("arib") || lower.contains("b24") -> "ARIB STD-B24"
+                        lower.contains("b27") -> "ARIB STD-B27"
+                        lower.contains("608") || lower.contains("cea608") -> "CEA-608"
+                        lower.contains("708") || lower.contains("cea708") -> "CEA-708"
+                        lower.contains("imsc") || lower.contains("im1") -> "TTML / IMSC 1.1"
+                        lower.contains("ebu") -> "EBU-TT-D"
+                        lower.contains("ttml") -> "TTML / EBU-TT-D"
+                        else -> "Subtitel LibVLC"
+                    }
                     SubtitleTrackInfo(
                         groupIndex = 0,
                         trackIndex = desc.id,
                         label = name,
                         language = mt?.language.orEmpty(),
                         mimeType = codecText,
-                        standardTag = if (isTtx) "Teletext" else "Subtitel LibVLC",
+                        standardTag = stdTag,
                         isTeletext = isTtx,
                         isSelected = desc.id == selectedSpuId
                     )
@@ -415,6 +522,7 @@ class LibVlcPlayerAdapter(
     }
 
     fun stopAndRelease(detachViewOnly: Boolean = false) {
+        cancelVoutFreezeCheck()
         val player = vlcPlayer
         vlcPlayer = null
         val vlc = libVlc
@@ -422,6 +530,7 @@ class LibVlcPlayerAdapter(
         currentMedia = null
         lastWidth = 0
         lastHeight = 0
+        hasAttachedViewsToCurrentPlayer = false
 
         if (player != null) {
             runCatching { player.setEventListener(null) }
@@ -434,6 +543,67 @@ class LibVlcPlayerAdapter(
         }
         if (!detachViewOnly) {
             attachedLayout = null
+        }
+    }
+
+    companion object {
+        fun resolveUseHardware(
+            accelMode: DecoderAccelerationMode,
+            useDeviceBuiltInHardware: Boolean,
+            forceSoftwareFallback: Boolean = false
+        ): Boolean = when {
+            forceSoftwareFallback -> false
+            accelMode == DecoderAccelerationMode.SOFTWARE -> false
+            accelMode == DecoderAccelerationMode.HARDWARE ||
+                accelMode == DecoderAccelerationMode.HARDWARE_PLUS -> true
+            else -> useDeviceBuiltInHardware
+        }
+
+        fun resolveCachingMs(bufferMode: StreamBufferSizeMode): Int = when (bufferMode) {
+            StreamBufferSizeMode.NONE -> 500
+            StreamBufferSizeMode.DEFAULT -> 1_100
+            StreamBufferSizeMode.INCREASED -> 1_800
+            StreamBufferSizeMode.LARGE -> 2_800
+        }
+
+        fun buildLibVlcOptions(
+            cachingMs: Int,
+            userAgent: String,
+            deinterlaceMode: DeinterlaceMode,
+            useHw: Boolean
+        ): List<String> = buildList {
+            add("--network-caching=$cachingMs")
+            add("--live-caching=$cachingMs")
+            add("--file-caching=$cachingMs")
+            add("--http-reconnect")
+            // Jitter 500ms & synchro default (-1) menjaga jam PCR/PTS audio-video tetap real-time tanpa delay
+            add("--clock-jitter=500")
+            add("--clock-synchro=-1")
+            add("--audio-desync=0")
+            add("--no-audio-time-stretch")
+            add("--avcodec-error-resilience=1")
+            add("--drop-late-frames")
+            add("--skip-frames")
+            add("--avcodec-threads=0")
+            add("--http-user-agent=$userAgent")
+            // AudioTrack native memiliki latensi & AudioTimestamp lebih akurat daripada OpenSLES
+            add("--aout=android_audiotrack,opensles")
+            when (deinterlaceMode) {
+                DeinterlaceMode.OFF -> add("--deinterlace=0")
+                DeinterlaceMode.ON -> {
+                    add("--deinterlace=1")
+                    add(if (useHw) "--deinterlace-mode=blend" else "--deinterlace-mode=yadif")
+                }
+                DeinterlaceMode.AUTO -> {
+                    add("--deinterlace=-1")
+                    add(if (useHw) "--deinterlace-mode=blend" else "--deinterlace-mode=yadif")
+                }
+            }
+            if (useHw) {
+                add("--codec=mediacodec_ndk,mediacodec_jni,all")
+            } else {
+                add("--codec=avcodec,all")
+            }
         }
     }
 }

@@ -2,8 +2,10 @@ package com.example.ui.components
 
 import android.graphics.Color as AndroidColor
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.Surface
+import android.view.SurfaceView
 import android.view.TextureView
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -33,9 +35,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -57,6 +62,7 @@ import com.example.data.model.AspectRatioMode
 import com.example.data.model.Channel
 import com.example.data.model.DeinterlaceMode
 import com.example.player.ManagedPlayerInstance
+import com.example.player.PlaybackSyncPolicy
 import com.example.player.StreamPlaybackStatus
 import com.example.ui.theme.AmberBright
 import com.example.ui.theme.CrimsonLive
@@ -127,6 +133,13 @@ private fun StableVideoSurface(
             .distinctUntilChanged()
     }
     val videoDimensions by videoDimensionsFlow.collectAsStateWithLifecycle(initialValue = 0 to 0)
+    val sourceFpsFlow = remember(playerInstance) {
+        playerInstance.techInfo
+            .map { it.frameRate }
+            .distinctUntilChanged()
+    }
+    val sourceFps by sourceFpsFlow.collectAsStateWithLifecycle(initialValue = 0f)
+    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     val aspectModifier = when (aspectRatioMode) {
         AspectRatioMode.RATIO_16_9 -> Modifier.aspectRatio(16f / 9f, matchHeightConstraintsFirst = false)
@@ -181,6 +194,7 @@ private fun StableVideoSurface(
                 modifier = Modifier.fillMaxSize()
             )
         } else if (usingLegacy) {
+            var legacyTextureSurface by remember { mutableStateOf<Surface?>(null) }
             AndroidView(
                 factory = { ctx ->
                     TextureView(ctx).apply {
@@ -189,16 +203,14 @@ private fun StableVideoSurface(
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                         surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            private var surface: Surface? = null
-
                             override fun onSurfaceTextureAvailable(
                                 st: SurfaceTexture,
                                 width: Int,
                                 height: Int
                             ) {
-                                surface?.release()
+                                legacyTextureSurface?.release()
                                 val s = Surface(st)
-                                surface = s
+                                legacyTextureSurface = s
                                 playerInstance.attachLegacySurface(s)
                             }
 
@@ -210,8 +222,8 @@ private fun StableVideoSurface(
 
                             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                 playerInstance.attachLegacySurface(null)
-                                surface?.release()
-                                surface = null
+                                legacyTextureSurface?.release()
+                                legacyTextureSurface = null
                                 return true
                             }
 
@@ -219,8 +231,22 @@ private fun StableVideoSurface(
                         }
                     }
                 },
+                update = { view ->
+                    if (view.isAvailable && legacyTextureSurface?.isValid != true) {
+                        view.surfaceTexture?.let { st ->
+                            legacyTextureSurface?.release()
+                            val s = Surface(st)
+                            legacyTextureSurface = s
+                            playerInstance.attachLegacySurface(s)
+                        }
+                    } else if (legacyTextureSurface?.isValid == true) {
+                        playerInstance.attachLegacySurface(legacyTextureSurface)
+                    }
+                },
                 onRelease = {
                     playerInstance.attachLegacySurface(null)
+                    legacyTextureSurface?.release()
+                    legacyTextureSurface = null
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -252,10 +278,11 @@ private fun StableVideoSurface(
                             subtitleView?.apply {
                                 setApplyEmbeddedStyles(true)
                                 setApplyEmbeddedFontSizes(true)
+                                setBottomPaddingFraction(0.07f)
                                 setStyle(
                                     CaptionStyleCompat(
                                         AndroidColor.WHITE,
-                                        AndroidColor.argb(160, 0, 0, 0),
+                                        AndroidColor.argb(165, 0, 0, 0),
                                         AndroidColor.TRANSPARENT,
                                         CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
                                         AndroidColor.BLACK,
@@ -263,9 +290,11 @@ private fun StableVideoSurface(
                                     )
                                 )
                             }
+                            playerViewRef = this
                         }
                     },
                     update = { view ->
+                        playerViewRef = view
                         val activePlayer = exoPlayer
                         if (activePlayer != null && view.player !== activePlayer) {
                             view.player = activePlayer
@@ -276,10 +305,37 @@ private fun StableVideoSurface(
                             view.resizeMode = resizeMode
                         }
                     },
-                    onReset = { view -> view.player = null },
-                    onRelease = { view -> view.player = null },
+                    onReset = { view ->
+                        view.player = null
+                        if (playerViewRef === view) playerViewRef = null
+                    },
+                    onRelease = { view ->
+                        view.player = null
+                        if (playerViewRef === view) playerViewRef = null
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+            // Media3 VideoFrameReleaseHelper sudah menyinkronkan Surface.setFrameRate() secara internal via BroadcastMediaCodecVideoRenderer.
+            // Hanya panggil manual saat ExoPlayer belum terpasang dan bukan di emulator virtual (SurfaceFlinger Cuttlefish/Goldfish dapat macet).
+            LaunchedEffect(playerViewRef, exoPlayer, sourceFps) {
+                if (Build.VERSION.SDK_INT >= 30 &&
+                    sourceFps > 0f &&
+                    exoPlayer == null &&
+                    !PlaybackSyncPolicy.isEmulatorEnvironment()
+                ) {
+                    val sv = playerViewRef?.videoSurfaceView as? SurfaceView
+                    val s = sv?.holder?.surface
+                    if (s != null && s.isValid) {
+                        runCatching {
+                            s.setFrameRate(
+                                sourceFps,
+                                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                            )
+                        }
+                    }
+                }
             }
         }
     }

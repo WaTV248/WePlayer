@@ -84,6 +84,7 @@ class Mp2AudioDecoder(
     private val core = Mp2FrameDecoder()
     private val pendingBytes = ByteArray(16384)
     private var pendingLen = 0
+    private var nextFramePtsUs = C.TIME_UNSET
 
     init {
         setInitialInputBufferSize(8192)
@@ -107,6 +108,7 @@ class Mp2AudioDecoder(
     ): Mp2DecoderException? {
         if (reset) {
             pendingLen = 0
+            nextFramePtsUs = C.TIME_UNSET
             core.resetFilterbank()
         }
 
@@ -114,9 +116,19 @@ class Mp2AudioDecoder(
         val incomingLen = data.remaining()
         if (incomingLen <= 0) return null
 
+        val inputPtsUs = inputBuffer.timeUs
+        nextFramePtsUs = resolveNextPtsUs(pendingLen, nextFramePtsUs, inputPtsUs)
+
         if (pendingLen + incomingLen > pendingBytes.size) {
-            // Drop stale leftover bytes if buffer overflows
-            pendingLen = 0
+            // Preserve the newest tail when buffer fills instead of wiping whole sync
+            val keep = maxOf(0, pendingBytes.size - incomingLen)
+            if (keep in 1 until pendingLen) {
+                System.arraycopy(pendingBytes, pendingLen - keep, pendingBytes, 0, keep)
+                pendingLen = keep
+            } else {
+                pendingLen = 0
+            }
+            nextFramePtsUs = inputPtsUs
         }
         val toRead = minOf(incomingLen, pendingBytes.size - pendingLen)
         data.get(pendingBytes, pendingLen, toRead)
@@ -136,17 +148,41 @@ class Mp2AudioDecoder(
         if (core.lastChannels > 0) outputChannels = core.lastChannels
 
         if (decodedShorts.isNotEmpty()) {
-            val outBuf: ByteBuffer = outputBuffer.init(inputBuffer.timeUs, decodedShorts.size * 2)
+            val emitPtsUs = if (nextFramePtsUs != C.TIME_UNSET) nextFramePtsUs else inputPtsUs
+            val chCount = outputChannels.coerceAtLeast(1)
+            val sr = outputSampleRate.coerceAtLeast(8000)
+            val sampleFrames = decodedShorts.size / chCount
+            val durationUs = (sampleFrames.toLong() * 1_000_000L) / sr.toLong()
+            if (emitPtsUs != C.TIME_UNSET && durationUs > 0L) {
+                nextFramePtsUs = emitPtsUs + durationUs
+            }
+
+            val outBuf: ByteBuffer = outputBuffer.init(emitPtsUs, decodedShorts.size * 2)
             outBuf.order(ByteOrder.LITTLE_ENDIAN)
             val sb = outBuf.asShortBuffer()
             sb.put(decodedShorts)
             outBuf.position(0)
             outBuf.limit(decodedShorts.size * 2)
         } else {
-            // Produce 0-byte output buffer so SimpleDecoder recycles cleanly while awaiting full frame
-            outputBuffer.init(inputBuffer.timeUs, 0).limit(0)
+            // Mark 0-byte placeholder shouldBeSkipped so AudioSink clock/PTS never drifts
+            outputBuffer.init(inputPtsUs, 0).limit(0)
+            outputBuffer.shouldBeSkipped = true
         }
         return null
+    }
+
+    companion object {
+        const val PTS_RESYNC_THRESHOLD_US: Long = 45_000L
+
+        fun resolveNextPtsUs(pendingLen: Int, currentNextPtsUs: Long, inputPtsUs: Long): Long {
+            if (pendingLen == 0 || currentNextPtsUs == C.TIME_UNSET) {
+                return inputPtsUs
+            }
+            if (inputPtsUs != C.TIME_UNSET && kotlin.math.abs(inputPtsUs - currentNextPtsUs) > PTS_RESYNC_THRESHOLD_US) {
+                return inputPtsUs
+            }
+            return currentNextPtsUs
+        }
     }
 }
 

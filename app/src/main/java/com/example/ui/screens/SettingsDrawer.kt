@@ -818,7 +818,7 @@ fun SettingsDrawerOverlay(
                                                     .clip(RoundedCornerShape(8.dp))
                                             )
                                             Spacer(Modifier.width(10.dp))
-                                            Text("WePlayer IPTV • Versi 1.1", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                            Text("WePlayer IPTV • Versi 1.2", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                                         }
                                         Text("Penyedia: ${providers.size} • TV: $tvCount • Radio: $radioCount", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                                         Text("Program EPG: $epgCount • Rekaman Media: $recordingCount", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)

@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import okhttp3.Authenticator
 import okhttp3.CookieJar
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.Route
@@ -34,6 +35,18 @@ object HttpNetworkHelper {
 
         if (allowInvalidSsl) {
             applyUnsafeSsl(builder)
+        }
+        return builder.build()
+    }
+
+    fun buildHttp11Client(
+        base: OkHttpClient,
+        forceNoCookies: Boolean = false
+    ): OkHttpClient {
+        val builder = base.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+        if (forceNoCookies) {
+            builder.cookieJar(CookieJar.NO_COOKIES)
         }
         return builder.build()
     }

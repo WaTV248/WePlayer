@@ -86,24 +86,24 @@ enum class StreamBufferSizeMode(
     NONE(
         id = "none",
         label = "Tidak Ada",
-        subtitle = "Latensi rendah 3–12 dtk untuk LAN/Wi-Fi lokal cepat tanpa mudah stall",
+        subtitle = "Real-time latensi rendah 3–10 dtk (responsif & stabil di Wi-Fi/LAN)",
         minBufferMs = 3_000,
-        maxBufferMs = 12_000,
-        playbackMs = 1_000,
-        rebufferMs = 2_000,
-        liveTargetOffsetMs = 2_500L,
-        liveMaxOffsetMs = 8_000L
+        maxBufferMs = 10_000,
+        playbackMs = 500,
+        rebufferMs = 1_000,
+        liveTargetOffsetMs = 1_000L,
+        liveMaxOffsetMs = 4_000L
     ),
     DEFAULT(
         id = "default",
         label = "Default",
-        subtitle = "Seimbang 15–50 dtk untuk live HLS/M3U8 & MPEG-TS minim stall",
-        minBufferMs = 15_000,
-        maxBufferMs = 50_000,
-        playbackMs = 2_000,
-        rebufferMs = 3_500,
-        liveTargetOffsetMs = 5_000L,
-        liveMaxOffsetMs = 18_000L
+        subtitle = "Real-time seimbang 8–30 dtk untuk live HLS/M3U8 & MPEG-TS bebas tersendat",
+        minBufferMs = 8_000,
+        maxBufferMs = 30_000,
+        playbackMs = 900,
+        rebufferMs = 1_800,
+        liveTargetOffsetMs = 1_800L,
+        liveMaxOffsetMs = 8_000L
     ),
     INCREASED(
         id = "increased",

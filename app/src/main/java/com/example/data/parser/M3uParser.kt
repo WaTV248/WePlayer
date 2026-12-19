@@ -19,10 +19,14 @@ data class NestedPlaylistRef(
 data class M3uParseResult(
     val channels: List<Channel>,
     val nestedPlaylists: List<NestedPlaylistRef>,
-    val epgUrls: List<String>
+    val epgUrls: List<String>,
+    val billedMessages: List<String> = emptyList()
 ) {
     val nestedPlaylistUrls: List<String>
         get() = nestedPlaylists.map { it.url }
+
+    val billedMessage: String
+        get() = billedMessages.joinToString("   •   ")
 }
 
 object M3uParser {
@@ -40,11 +44,14 @@ object M3uParser {
         val channels = mutableListOf<Channel>()
         val nestedPlaylists = mutableListOf<NestedPlaylistRef>()
         val epgUrls = linkedSetOf<String>()
+        val billedMessages = linkedSetOf<String>()
+        val seenChannelIds = HashSet<String>()
 
         BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
             var playlistDefaultUserAgent = ""
             var playlistDefaultReferer = ""
             var playlistDefaultOrigin = ""
+            var playlistDefaultGroup = ""
             var pendingExtInfLine: String? = null
             var pendingGroup: String? = null
             var pendingLicenseType = ""
@@ -64,15 +71,39 @@ object M3uParser {
                     line.startsWith("#EXTM3U", ignoreCase = true) -> {
                         val attrs = parseAttributes(line)
                         collectEpgAttributes(attrs, baseUrl, epgUrls)
+                        collectBilledMessage(attrs["billed-msg"], billedMessages)
                         val globalUa = extractAttrUserAgent(attrs)
                         if (globalUa.isNotBlank()) playlistDefaultUserAgent = globalUa
                         val globalRef = extractAttrReferer(attrs)
                         if (globalRef.isNotBlank()) playlistDefaultReferer = globalRef
                         val globalOrigin = extractAttrOrigin(attrs)
                         if (globalOrigin.isNotBlank()) playlistDefaultOrigin = globalOrigin
+                        val globalGroup = attrs["group-title"].orEmpty().trim()
+                        if (globalGroup.isNotBlank()) playlistDefaultGroup = globalGroup
+                    }
+
+                    line.startsWith("#BILLED-MSG:", ignoreCase = true) ||
+                        line.startsWith("#EXT-BILLED-MSG:", ignoreCase = true) ||
+                        line.startsWith("#EXT-X-BILLED-MSG:", ignoreCase = true) -> {
+                        val msg = line.substringAfter(":", "").trim().trim('"', '\'')
+                        collectBilledMessage(msg, billedMessages)
+                    }
+
+                    line.startsWith("#URL-TVG:", ignoreCase = true) -> {
+                        val rawUrl = line.substringAfter(":", "").trim().trim('"', '\'')
+                        collectEpgUrlString(rawUrl, baseUrl, epgUrls)
                     }
 
                     line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                        if (pendingExtInfLine != null) {
+                            pendingGroup = null
+                            pendingLicenseType = ""
+                            pendingLicenseKey = ""
+                            pendingUserAgent = ""
+                            pendingReferer = ""
+                            pendingOrigin = ""
+                            pendingExtraHeaders.clear()
+                        }
                         pendingExtInfLine = line
                     }
 
@@ -134,110 +165,138 @@ object M3uParser {
                     }
 
                     else -> {
-                        // Stream URL or nested playlist URL
+                        val currentExtInf = pendingExtInfLine
+                        if (currentExtInf == null) {
+                            // Ignore any plain text / bare lines not connected to an #EXTINF directive
+                            pendingGroup = null
+                            pendingLicenseType = ""
+                            pendingLicenseKey = ""
+                            pendingUserAgent = ""
+                            pendingReferer = ""
+                            pendingOrigin = ""
+                            pendingExtraHeaders.clear()
+                            continue
+                        }
+
+                        // Stream URL or nested playlist URL linked to #EXTINF
                         val (rawStreamUrl, pipeHeaders) = splitPipeHeaders(line)
                         val cleanUrl = resolveUrlIfPossible(rawStreamUrl, baseUrl)
-                        val attrs = pendingExtInfLine?.let { parseAttributes(it) }.orEmpty()
-                        collectEpgAttributes(attrs, baseUrl, epgUrls)
+                        if (isLikelyStreamOrPlaylistTarget(cleanUrl)) {
+                            val attrs = parseExtInfAttributes(currentExtInf)
+                            collectEpgAttributes(attrs, baseUrl, epgUrls)
+                            collectBilledMessage(attrs["billed-msg"], billedMessages)
 
-                        val displayName = pendingExtInfLine
-                            ?.let { extractDisplayName(it) }
-                            ?.ifBlank { attrs["tvg-name"].orEmpty() }
-                            ?.ifBlank { cleanUrl.substringAfterLast("/").substringBefore("?") }
-                            ?: cleanUrl.substringAfterLast("/").substringBefore("?")
+                            val displayName = extractDisplayName(currentExtInf)
+                                .ifBlank { attrs["tvg-name"].orEmpty() }
+                                .ifBlank { cleanUrl.substringAfterLast("/").substringBefore("?") }
 
-                        val pipeUa = findHeaderIgnoreCase(pipeHeaders, "User-Agent", "http-user-agent")
-                        val pipeRef = findHeaderIgnoreCase(pipeHeaders, "Referer", "Referrer", "http-referrer", "http-referer")
-                        val pipeOrigin = findHeaderIgnoreCase(pipeHeaders, "Origin", "http-origin")
-                        val resolvedUa = pipeUa
-                            .ifBlank { pendingUserAgent }
-                            .ifBlank { extractAttrUserAgent(attrs) }
-                            .ifBlank { playlistDefaultUserAgent }
-                        val resolvedRef = pipeRef
-                            .ifBlank { pendingReferer }
-                            .ifBlank { extractAttrReferer(attrs) }
-                            .ifBlank { playlistDefaultReferer }
-                        val resolvedOrigin = pipeOrigin
-                            .ifBlank { pendingOrigin }
-                            .ifBlank { extractAttrOrigin(attrs) }
-                            .ifBlank { playlistDefaultOrigin }
+                            val pipeUa = findHeaderIgnoreCase(pipeHeaders, "User-Agent", "http-user-agent")
+                            val pipeRef = findHeaderIgnoreCase(pipeHeaders, "Referer", "Referrer", "http-referrer", "http-referer")
+                            val pipeOrigin = findHeaderIgnoreCase(pipeHeaders, "Origin", "http-origin")
+                            val resolvedUa = pipeUa
+                                .ifBlank { pendingUserAgent }
+                                .ifBlank { extractAttrUserAgent(attrs) }
+                                .ifBlank { playlistDefaultUserAgent }
+                            val resolvedRef = pipeRef
+                                .ifBlank { pendingReferer }
+                                .ifBlank { extractAttrReferer(attrs) }
+                                .ifBlank { playlistDefaultReferer }
+                            val resolvedOrigin = pipeOrigin
+                                .ifBlank { pendingOrigin }
+                                .ifBlank { extractAttrOrigin(attrs) }
+                                .ifBlank { playlistDefaultOrigin }
 
-                        val typeAttr = attrs["type"].orEmpty().trim()
-                        val pathWithoutQuery = cleanUrl.substringBefore('?')
-                        val isExplicitPlaylist = typeAttr.equals("playlist", ignoreCase = true)
-                        val isBareM3uRef = pendingExtInfLine == null &&
-                            pathWithoutQuery.endsWith(".m3u", ignoreCase = true)
+                            val typeAttr = attrs["type"].orEmpty().trim()
+                            val isExplicitPlaylist = typeAttr.equals("playlist", ignoreCase = true) ||
+                                typeAttr.equals("m3u", ignoreCase = true)
 
-                        if ((isExplicitPlaylist || isBareM3uRef) && cleanUrl.isNotBlank()) {
-                            val nestedGroup = attrs["group-title"].orEmpty()
-                                .ifBlank { pendingGroup.orEmpty() }
-                                .ifBlank { displayName.trim() }
-                            nestedPlaylists.add(
-                                NestedPlaylistRef(
-                                    url = cleanUrl,
-                                    title = displayName.trim(),
-                                    groupTitle = nestedGroup,
-                                    userAgent = resolvedUa,
-                                    referer = resolvedRef,
-                                    origin = resolvedOrigin
+                            if (isExplicitPlaylist && cleanUrl.isNotBlank()) {
+                                val nestedGroup = attrs["group-title"].orEmpty()
+                                    .ifBlank { pendingGroup.orEmpty() }
+                                    .ifBlank { playlistDefaultGroup }
+                                    .ifBlank { displayName.trim() }
+                                nestedPlaylists.add(
+                                    NestedPlaylistRef(
+                                        url = cleanUrl,
+                                        title = displayName.trim(),
+                                        groupTitle = nestedGroup,
+                                        userAgent = resolvedUa,
+                                        referer = resolvedRef,
+                                        origin = resolvedOrigin
+                                    )
                                 )
-                            )
-                        } else if (cleanUrl.isNotBlank()) {
-                            val chNoRaw = attrs["ch-number"].orEmpty().trim()
-                            val parsedChNo = chNoRaw.toIntOrNull() ?: autoNumber
-                            if (chNoRaw.isBlank()) autoNumber++ else autoNumber = maxOf(autoNumber + 1, parsedChNo + 1)
-
-                            val groupTitle = attrs["group-title"].orEmpty()
-                                .ifBlank { pendingGroup.orEmpty() }
-                                .ifBlank { defaultGroupTitle }
-                                .ifBlank { "Umum" }
-
-                            val isRadio = isRadioChannel(
-                                attrs = attrs,
-                                displayName = displayName,
-                                groupTitle = groupTitle,
-                                streamUrl = cleanUrl
-                            )
-
-                            val logoUrl = attrs["tvg-logo"].orEmpty().trim()
-                            val tvgId = attrs["tvg-id"].orEmpty().trim()
-                            val tvgName = attrs["tvg-name"].orEmpty().trim().ifBlank { displayName.trim() }
-
-                            val combinedHeaders = LinkedHashMap<String, String>()
-                            combinedHeaders.putAll(pendingExtraHeaders)
-                            combinedHeaders.putAll(pipeHeaders)
-                            if (resolvedOrigin.isNotBlank()) {
-                                val existingOriginKeys = combinedHeaders.keys.filter {
-                                    it.equals("Origin", ignoreCase = true) || it.equals("http-origin", ignoreCase = true)
+                            } else if (cleanUrl.isNotBlank()) {
+                                val chNoRaw = attrs["ch-number"].orEmpty().trim()
+                                val explicitChNo = parseExplicitChNumber(chNoRaw)
+                                val parsedChNo = explicitChNo ?: autoNumber
+                                if (explicitChNo == null) {
+                                    autoNumber++
+                                } else {
+                                    autoNumber = maxOf(autoNumber, parsedChNo + 1)
                                 }
-                                existingOriginKeys.forEach { combinedHeaders.remove(it) }
-                                combinedHeaders["Origin"] = resolvedOrigin
-                            }
-                            val extraJson = if (combinedHeaders.isNotEmpty()) {
-                                encodeFlatJsonHeaders(combinedHeaders)
-                            } else ""
 
-                            channels.add(
-                                Channel(
-                                    id = hashId(providerId, cleanUrl, displayName, parsedChNo),
-                                    providerId = providerId,
-                                    channelNumber = parsedChNo,
-                                    channelNumberRaw = chNoRaw.ifBlank { parsedChNo.toString() },
-                                    name = displayName.trim(),
-                                    streamUrl = cleanUrl,
-                                    logoUrl = logoUrl,
-                                    onlineFallbackLogoUrl = buildOnlineLogoUrl(displayName, tvgId),
+                                val groupTitle = attrs["group-title"].orEmpty()
+                                    .ifBlank { pendingGroup.orEmpty() }
+                                    .ifBlank { playlistDefaultGroup }
+                                    .ifBlank { defaultGroupTitle }
+                                    .ifBlank { "Umum" }
+
+                                val isRadio = isRadioChannel(
+                                    attrs = attrs,
+                                    displayName = displayName,
                                     groupTitle = groupTitle,
-                                    tvgId = tvgId,
-                                    tvgName = tvgName,
-                                    isRadio = isRadio,
-                                    licenseType = pendingLicenseType,
-                                    licenseKey = pendingLicenseKey,
-                                    userAgent = resolvedUa,
-                                    referer = resolvedRef,
-                                    extraHeadersJson = extraJson
+                                    streamUrl = cleanUrl
                                 )
-                            )
+
+                                val logoUrl = attrs["tvg-logo"].orEmpty().trim()
+                                val tvgId = attrs["tvg-id"].orEmpty().trim()
+                                val tvgName = attrs["tvg-name"].orEmpty().trim().ifBlank { displayName.trim() }
+
+                                val combinedHeaders = LinkedHashMap<String, String>()
+                                combinedHeaders.putAll(pendingExtraHeaders)
+                                combinedHeaders.putAll(pipeHeaders)
+                                if (resolvedOrigin.isNotBlank()) {
+                                    val existingOriginKeys = combinedHeaders.keys.filter {
+                                        it.equals("Origin", ignoreCase = true) || it.equals("http-origin", ignoreCase = true)
+                                    }
+                                    existingOriginKeys.forEach { combinedHeaders.remove(it) }
+                                    combinedHeaders["Origin"] = resolvedOrigin
+                                }
+                                val extraJson = if (combinedHeaders.isNotEmpty()) {
+                                    encodeFlatJsonHeaders(combinedHeaders)
+                                } else ""
+
+                                val baseId = hashId(providerId, cleanUrl, displayName, parsedChNo)
+                                var uniqueId = baseId
+                                var dupIndex = 2
+                                while (!seenChannelIds.add(uniqueId)) {
+                                    uniqueId = "${baseId}_$dupIndex"
+                                    dupIndex++
+                                }
+
+                                channels.add(
+                                    Channel(
+                                        id = uniqueId,
+                                        providerId = providerId,
+                                        channelNumber = parsedChNo,
+                                        channelNumberRaw = if (explicitChNo != null) chNoRaw else parsedChNo.toString(),
+                                        name = displayName.trim(),
+                                        streamUrl = cleanUrl,
+                                        logoUrl = logoUrl,
+                                        onlineFallbackLogoUrl = buildOnlineLogoUrl(displayName, tvgId),
+                                        groupTitle = groupTitle,
+                                        tvgId = tvgId,
+                                        tvgName = tvgName,
+                                        isRadio = isRadio,
+                                        licenseType = pendingLicenseType,
+                                        licenseKey = pendingLicenseKey,
+                                        userAgent = resolvedUa,
+                                        referer = resolvedRef,
+                                        extraHeadersJson = extraJson,
+                                        hasExplicitChNumber = explicitChNo != null
+                                    )
+                                )
+                            }
                         }
 
                         // Reset per-item pending state
@@ -254,11 +313,49 @@ object M3uParser {
             }
         }
 
+        val resolvedChannels = resolveUnnumberedChannelCollisions(channels, startingIndex)
+
         return M3uParseResult(
-            channels = channels,
+            channels = resolvedChannels,
             nestedPlaylists = nestedPlaylists,
-            epgUrls = epgUrls.toList()
+            epgUrls = epgUrls.toList(),
+            billedMessages = billedMessages.toList()
         )
+    }
+
+    private fun isLikelyStreamOrPlaylistTarget(cleanUrl: String): Boolean {
+        if (cleanUrl.isBlank()) return false
+        if (cleanUrl.contains("://")) return true
+        return !cleanUrl.contains(' ') && (cleanUrl.contains('/') || cleanUrl.contains('.'))
+    }
+
+    private fun resolveUnnumberedChannelCollisions(
+        channels: List<Channel>,
+        startingIndex: Int
+    ): List<Channel> {
+        if (channels.none { !it.hasExplicitChNumber }) return channels
+        val usedNumbers = channels
+            .filter { it.hasExplicitChNumber }
+            .map { it.channelNumber }
+            .toHashSet()
+        return channels.map { ch ->
+            if (ch.hasExplicitChNumber) {
+                ch
+            } else {
+                var candidate = maxOf(startingIndex, ch.channelNumber)
+                while (!usedNumbers.add(candidate)) {
+                    candidate++
+                }
+                if (candidate == ch.channelNumber) {
+                    ch
+                } else {
+                    ch.copy(
+                        channelNumber = candidate,
+                        channelNumberRaw = candidate.toString()
+                    )
+                }
+            }
+        }
     }
 
     private fun extractAttrUserAgent(attrs: Map<String, String>): String {
@@ -305,12 +402,34 @@ object M3uParser {
             attrs["tvg-url"]
         )
         rawTvgUrls.forEach { combined ->
-            combined.split(",", ";")
-                .map { it.trim().trim('"', '\'') }
-                .filter { it.isNotBlank() }
-                .map { resolveUrlIfPossible(it, baseUrl) }
-                .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
-                .forEach { epgUrls.add(it) }
+            collectEpgUrlString(combined, baseUrl, epgUrls)
+        }
+    }
+
+    private fun collectEpgUrlString(
+        combined: String,
+        baseUrl: String?,
+        epgUrls: MutableSet<String>
+    ) {
+        combined.split(",", ";")
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.isNotBlank() }
+            .map { resolveUrlIfPossible(it, baseUrl) }
+            .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            .forEach { epgUrls.add(it) }
+    }
+
+    private fun collectBilledMessage(
+        rawMessage: String?,
+        outMessages: MutableSet<String>
+    ) {
+        val normalized = rawMessage
+            .orEmpty()
+            .replace("\\n", " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (normalized.isNotBlank()) {
+            outMessages.add(normalized)
         }
     }
 
@@ -324,6 +443,25 @@ object M3uParser {
         return runCatching { URI(baseUrl).resolve(clean).toString() }.getOrDefault(clean)
     }
 
+    private fun parseExplicitChNumber(raw: String): Int? {
+        if (raw.isBlank()) return null
+        raw.toIntOrNull()?.let { num ->
+            if (num >= 0) return num
+        }
+        val cleaned = raw.removePrefix("CH").removePrefix("ch").trim()
+        cleaned.toIntOrNull()?.let { num ->
+            if (num >= 0) return num
+        }
+        val leadingDigits = Regex("""^(\d+)""").find(cleaned)?.groupValues?.getOrNull(1)
+        return leadingDigits?.toIntOrNull()?.takeIf { it >= 0 }
+    }
+
+    private fun parseExtInfAttributes(extInfLine: String): Map<String, String> {
+        val commaIdx = findDisplayNameCommaIndex(extInfLine)
+        val headerPart = if (commaIdx >= 0) extInfLine.substring(0, commaIdx) else extInfLine
+        return parseAttributes(headerPart)
+    }
+
     private fun parseAttributes(line: String): Map<String, String> {
         val map = mutableMapOf<String, String>()
         attrRegex.findAll(line).forEach { match ->
@@ -335,7 +473,7 @@ object M3uParser {
         return map
     }
 
-    private fun extractDisplayName(extInfLine: String): String {
+    private fun findDisplayNameCommaIndex(extInfLine: String): Int {
         var inDouble = false
         var inSingle = false
         var lastComma = -1
@@ -347,6 +485,11 @@ object M3uParser {
                 c == ',' && !inDouble && !inSingle -> lastComma = i
             }
         }
+        return lastComma
+    }
+
+    private fun extractDisplayName(extInfLine: String): String {
+        val lastComma = findDisplayNameCommaIndex(extInfLine)
         return if (lastComma >= 0 && lastComma + 1 < extInfLine.length) {
             extInfLine.substring(lastComma + 1).trim()
         } else ""
@@ -399,6 +542,12 @@ object M3uParser {
         val tvgTypeAttr = attrs["tvg-type"].orEmpty().trim()
         val mediaTypeAttr = attrs["media-type"].orEmpty().trim()
         val radioAttr = attrs["radio"].orEmpty().trim()
+        if (typeAttr.equals("tv", ignoreCase = true) ||
+            typeAttr.equals("live", ignoreCase = true) ||
+            typeAttr.equals("video", ignoreCase = true)
+        ) {
+            return false
+        }
         val explicitRadio = typeAttr.equals("radio", ignoreCase = true) ||
             tvgTypeAttr.equals("radio", ignoreCase = true) ||
             mediaTypeAttr.equals("radio", ignoreCase = true) ||

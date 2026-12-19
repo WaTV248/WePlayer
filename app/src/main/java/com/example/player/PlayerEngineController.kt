@@ -3,6 +3,7 @@ package com.example.player
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.session.MediaSession
@@ -17,6 +18,7 @@ import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.FileTypes
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -27,10 +29,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -40,11 +44,16 @@ import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
+import androidx.media3.exoplayer.hls.BundledHlsMediaChunkExtractor
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsExtractorFactory
+import androidx.media3.exoplayer.hls.HlsMediaChunkExtractor
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
@@ -53,11 +62,19 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.extractor.ts.TsExtractor
 import com.example.data.model.AspectRatioMode
@@ -159,6 +176,8 @@ class ManagedPlayerInstance(
 
     private var androidMediaPlayer: MediaPlayer? = null
     private var legacySurface: Surface? = null
+    private var legacyVideoRendered: Boolean = false
+    private var legacyIsPrepared: Boolean = false
     private var libVlcAdapter: LibVlcPlayerAdapter? = null
     private var pendingLibVlcLayout: VLCVideoLayout? = null
     private var currentAspectRatioMode: AspectRatioMode = AspectRatioMode.FIT
@@ -198,12 +217,12 @@ class ManagedPlayerInstance(
     private var activeTrackGroups: List<Tracks.Group> = emptyList()
     private val liveCueLines = mutableListOf<String>()
     private val liveByteCounter = AtomicLong(0L)
-    private var measuredRenderedFps: Float = 0f
     private var lockedNominalFps: Float = 0f
     private var lastTrackVideoBitrateBps: Int = 0
     private var lastTrackAudioBitrateBps: Int = 0
     private var activeBandwidthMeter: DefaultBandwidthMeter? = null
     private var activeAutoReconnectCount: Int = 0
+    private var hasReachedReadyThisLoad: Boolean = false
     private val quarantinedHwDecoders = ConcurrentHashMap.newKeySet<String>()
     private var activeSessionAccelerationOverride: DecoderAccelerationMode? = null
     private var activeDecoderFallbackReason: String = ""
@@ -213,6 +232,7 @@ class ManagedPlayerInstance(
     @Volatile
     private var lastDiscontinuityAtMs: Long = 0L
     private val consecutiveDropBursts = AtomicInteger(0)
+    private val isRunningOnEmulator: Boolean = PlaybackSyncPolicy.isEmulatorEnvironment()
 
     private val supports4kUhd: Boolean by lazy {
         runCatching {
@@ -314,16 +334,16 @@ class ManagedPlayerInstance(
 
     private fun applyDeinterlaceVideoParams(player: ExoPlayer, mode: DeinterlaceMode) {
         /*
-         * Catatan Teknis Media3 (androidx.media3:media3-exoplayer:1.11.1):
-         * Nonaktifkan pergantian refresh rate agresif pada mode AUTO/OFF atau saat fallback aktif
-         * agar tidak memicu Surface.setFrameRate() freeze pada perangkat Android/TV Box tertentu.
+         * Sinkronkan Surface/Display cadence ke frame rate sumber siaran (25/29.97/30/50/59.97/60 fps)
+         * menggunakan ONLY_IF_SEAMLESS pada perangkat fisik; nonaktifkan di emulator virtual
+         * (Cuttlefish/Goldfish/AI Studio) agar SurfaceFlinger virtual tidak membekukan video.
          */
         runCatching {
             player.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
             player.videoChangeFrameRateStrategy = if (
-                mode == DeinterlaceMode.ON &&
+                !isRunningOnEmulator &&
                 !disableFrameRateChangeForChannel &&
-                currentQualityMode != HardwareCodecQualityMode.COMPATIBILITY
+                mode != DeinterlaceMode.OFF
             ) {
                 C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
             } else {
@@ -341,8 +361,17 @@ class ManagedPlayerInstance(
 
     fun attachLegacySurface(surface: Surface?) {
         legacySurface = surface
+        val mp = androidMediaPlayer ?: return
         runCatching {
-            androidMediaPlayer?.setSurface(surface)
+            mp.setSurface(surface)
+            if (surface != null && surface.isValid && legacyIsPrepared && !mp.isPlaying) {
+                mp.start()
+                _isPlaying.value = true
+                _isBuffering.value = false
+                _playbackStatus.value = StreamPlaybackStatus.LIVE
+                _statusDetail.value = "Live"
+                syncMediaSession(PlaybackState.STATE_PLAYING)
+            }
         }
     }
 
@@ -487,6 +516,7 @@ class ManagedPlayerInstance(
         preferAudioDescription: Boolean
     ) {
         loadJob?.cancel()
+        hasReachedReadyThisLoad = false
         loadJob = scope.launch {
             val resolved = StreamResolver.resolve(channel, okHttpClient)
             lastResolvedStream = resolved
@@ -524,7 +554,7 @@ class ManagedPlayerInstance(
 
             when (decoder) {
                 DecoderEngine.MEDIA_PLAYER, DecoderEngine.MEDIA_PLAYER_PLUS -> {
-                    prepareLegacyMediaPlayer(resolved, decoder)
+                    prepareLegacyMediaPlayer(channel, resolved, decoder, isLiveStream = !isLocalRecordingSession)
                 }
                 DecoderEngine.LIBVLC -> {
                     prepareLibVlcPlayer(channel, resolved, isLiveStream = !isLocalRecordingSession)
@@ -551,7 +581,6 @@ class ManagedPlayerInstance(
         activeVideoDecoderIsHardware = null
         teletextAutoSelectedTrack = false
         liveByteCounter.set(0L)
-        measuredRenderedFps = 0f
         lockedNominalFps = 0f
         lastTrackVideoBitrateBps = 0
         lastTrackAudioBitrateBps = 0
@@ -612,7 +641,7 @@ class ManagedPlayerInstance(
                 if (snap.frameRate > 0f && lockedNominalFps <= 0f) {
                     lockedNominalFps = snapBroadcastFps(snap.frameRate)
                 }
-                val finalFps = if (lockedNominalFps > 0f) lockedNominalFps else snap.frameRate
+                val finalFps = if (lockedNominalFps > 0f) lockedNominalFps else 0f
                 activeVideoDecoderName = if (snap.isHardwareAccelerated) "LibVLC MediaCodec HW" else "LibVLC FFmpeg SW"
                 activeVideoDecoderIsHardware = snap.isHardwareAccelerated
                 _techInfo.value = _techInfo.value.copy(
@@ -693,44 +722,150 @@ class ManagedPlayerInstance(
         }
     }
 
-    private fun prepareLegacyMediaPlayer(resolved: ResolvedStream, decoder: DecoderEngine) {
+    private fun prepareLegacyMediaPlayer(
+        channel: Channel,
+        resolved: ResolvedStream,
+        decoder: DecoderEngine,
+        isLiveStream: Boolean
+    ) {
         releaseExoOnly()
         releaseLibVlcOnly()
         releaseLegacyOnly()
         _usingLibVlc.value = false
         _usingLegacyMediaPlayer.value = true
+        legacyVideoRendered = false
+        legacyIsPrepared = false
 
         try {
             val mp = MediaPlayer().apply {
-                setOnPreparedListener {
+                setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                setOnVideoSizeChangedListener { _, width, height ->
+                    if (width > 0 && height > 0) {
+                        legacyVideoRendered = true
+                        _techInfo.value = _techInfo.value.copy(width = width, height = height)
+                    }
+                }
+                setOnInfoListener { _, what, _ ->
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                            legacyVideoRendered = true
+                            _isBuffering.value = false
+                            _playbackStatus.value = StreamPlaybackStatus.LIVE
+                            _statusDetail.value = "Live"
+                            false
+                        }
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                            _isBuffering.value = true
+                            _playbackStatus.value = StreamPlaybackStatus.BUFFERING
+                            _statusDetail.value = "Buffering..."
+                            false
+                        }
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                            _isBuffering.value = false
+                            _playbackStatus.value = StreamPlaybackStatus.LIVE
+                            _statusDetail.value = "Live"
+                            false
+                        }
+                        else -> false
+                    }
+                }
+                setOnPreparedListener { player ->
+                    legacyIsPrepared = true
                     activeAutoReconnectCount = 0
                     _reconnectAttempt.value = 0
                     _isBuffering.value = false
+                    legacySurface?.takeIf { it.isValid }?.let { validSurface ->
+                        runCatching { player.setSurface(validSurface) }
+                    }
+                    player.start()
                     _isPlaying.value = true
                     _playbackStatus.value = StreamPlaybackStatus.LIVE
                     _statusDetail.value = "Live"
-                    start()
                     syncMediaSession(PlaybackState.STATE_PLAYING)
                     _techInfo.value = _techInfo.value.copy(
-                        width = videoWidth,
-                        height = videoHeight,
+                        width = player.videoWidth.coerceAtLeast(0),
+                        height = player.videoHeight.coerceAtLeast(0),
                         videoCodec = if (decoder == DecoderEngine.MEDIA_PLAYER_PLUS) "MediaPlayer+ HTTP" else "Android MediaPlayer"
                     )
                 }
+                setOnCompletionListener {
+                    if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                        scheduleAutoReconnect("Aliran MediaPlayer terputus, menyambungkan ulang...")
+                    } else {
+                        _isPlaying.value = false
+                        syncMediaSession(PlaybackState.STATE_STOPPED)
+                    }
+                }
                 setOnErrorListener { _, what, extra ->
-                    _isBuffering.value = false
-                    syncMediaSession(PlaybackState.STATE_ERROR)
-                    _playbackStatus.value = StreamPlaybackStatus.FAILED
-                    _statusDetail.value = "MediaPlayer error ($what/$extra)"
-                    _errorMessage.value = "MediaPlayer error ($what/$extra) — coba ganti codec ke ExoPlayer"
-                    true
+                    if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                        scheduleAutoReconnect("MediaPlayer gangguan ($what/$extra), menyambungkan ulang...")
+                        true
+                    } else {
+                        _isBuffering.value = false
+                        syncMediaSession(PlaybackState.STATE_ERROR)
+                        _playbackStatus.value = StreamPlaybackStatus.FAILED
+                        _statusDetail.value = "MediaPlayer error ($what/$extra)"
+                        _errorMessage.value = "MediaPlayer error ($what/$extra) — coba ganti codec ke ExoPlayer"
+                        true
+                    }
                 }
                 val uri = Uri.parse(resolved.resolvedUrl)
                 setDataSource(context, uri, resolved.headers)
-                legacySurface?.let { setSurface(it) }
+                legacySurface?.takeIf { it.isValid }?.let { setSurface(it) }
                 prepareAsync()
             }
             androidMediaPlayer = mp
+
+            // Pantau MediaPlayer bila audio berjalan tapi visual tidak kunjung tampil/membeku
+            watchdogJob?.cancel()
+            watchdogJob = scope.launch {
+                var frozenSec = 0
+                var lastPos = -1
+                while (isActive && androidMediaPlayer === mp && currentChannel?.id == channel.id) {
+                    delay(1_000L)
+                    if (!legacyIsPrepared) continue
+                    val playing = runCatching { mp.isPlaying }.getOrDefault(false)
+                    val curPos = runCatching { mp.currentPosition }.getOrDefault(0)
+                    val hasVideo = !channel.isRadio
+                    if (playing && hasVideo && !legacyVideoRendered && mp.videoWidth <= 0) {
+                        frozenSec++
+                        if (frozenSec >= 5 && isLiveStream) {
+                            Log.w(TAG, "Legacy MediaPlayer visual membeku (0 frame), beralih ke ExoPlayer")
+                            _statusDetail.value = "MediaPlayer visual macet, menyinkronkan dengan ExoPlayer..."
+                            prepareExoPlayer(
+                                channel = channel,
+                                resolved = resolved,
+                                decoder = DecoderEngine.EXOPLAYER,
+                                preferAudioDescription = currentPreferAudioDescription,
+                                isLiveStream = true
+                            )
+                            break
+                        }
+                    } else if (isLiveStream && playing && curPos == lastPos && frozenSec >= 5) {
+                        Log.w(TAG, "Legacy MediaPlayer macet/tersendat ($frozenSec dtk), beralih ke ExoPlayer")
+                        _statusDetail.value = "MediaPlayer tersendat, menyambungkan ulang lewat ExoPlayer..."
+                        prepareExoPlayer(
+                            channel = channel,
+                            resolved = resolved,
+                            decoder = DecoderEngine.EXOPLAYER,
+                            preferAudioDescription = currentPreferAudioDescription,
+                            isLiveStream = true
+                        )
+                        break
+                    } else if (curPos == lastPos && isLiveStream && playing) {
+                        frozenSec++
+                    } else {
+                        frozenSec = 0
+                    }
+                    lastPos = curPos
+                }
+            }
         } catch (e: Exception) {
             _isBuffering.value = false
             syncMediaSession(PlaybackState.STATE_ERROR)
@@ -748,7 +883,8 @@ class ManagedPlayerInstance(
         containerFallbackAttempt: Int = 0,
         forceNoCookies: Boolean = false,
         isLiveStream: Boolean = true,
-        sessionAccelerationOverride: DecoderAccelerationMode? = activeSessionAccelerationOverride
+        sessionAccelerationOverride: DecoderAccelerationMode? = activeSessionAccelerationOverride,
+        httpTransportMode: HttpTransportMode = HttpTransportMode.OKHTTP_DEFAULT
     ) {
         releaseLegacyOnly()
         releaseLibVlcOnly()
@@ -768,35 +904,79 @@ class ManagedPlayerInstance(
             activeSessionAccelerationOverride = sessionAccelerationOverride
         }
 
-        val drmConfig = ClearKeyDrmHelper.parseChannelDrm(channel)
-        val localClearKeyManager = ClearKeyDrmHelper.buildLocalClearKeyManager(drmConfig)
-
-        val clientForPlayback = if (forceNoCookies) {
-            okHttpClient.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
-        } else {
-            okHttpClient
-        }
         val ua = resolved.headers.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value
             ?: StreamResolver.DEFAULT_BROWSER_UA
         currentActiveUserAgent = ua
-        val extraProperties = resolved.headers
-            .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        currentActiveOrigin = resolved.headers.entries
+            .firstOrNull { it.key.equals("Origin", ignoreCase = true) }
+            ?.value
+            .orEmpty()
+        currentActiveReferer = resolved.headers.entries
+            .firstOrNull { it.key.equals("Referer", ignoreCase = true) }
+            ?.value
+            .orEmpty()
+        _techInfo.value = _techInfo.value.copy(
+            activeUserAgent = currentActiveUserAgent,
+            activeOrigin = currentActiveOrigin,
+            activeReferer = currentActiveReferer
+        )
 
-        val httpFactory = OkHttpDataSource.Factory(clientForPlayback).apply {
-            if (extraProperties.isNotEmpty()) {
-                setDefaultRequestProperties(extraProperties)
-            }
-            setUserAgent(ua)
+        val extraProperties = resolved.headers.filterKeys { key ->
+            !key.equals("User-Agent", ignoreCase = true) &&
+                (!forceNoCookies || !key.equals("Cookie", ignoreCase = true))
         }
+
+        val httpFactory: HttpDataSource.Factory = when (httpTransportMode) {
+            HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION -> {
+                DefaultHttpDataSource.Factory()
+                    .setUserAgent(ua)
+                    .setAllowCrossProtocolRedirects(true)
+                    .setConnectTimeoutMs(15_000)
+                    .setReadTimeoutMs(30_000)
+                    .apply {
+                        if (extraProperties.isNotEmpty()) {
+                            setDefaultRequestProperties(extraProperties)
+                        }
+                    }
+            }
+            HttpTransportMode.OKHTTP_HTTP_1_1 -> {
+                val h1Client = HttpNetworkHelper.buildHttp11Client(okHttpClient, forceNoCookies = forceNoCookies)
+                OkHttpDataSource.Factory(h1Client).apply {
+                    if (extraProperties.isNotEmpty()) {
+                        setDefaultRequestProperties(extraProperties)
+                    }
+                    setUserAgent(ua)
+                }
+            }
+            HttpTransportMode.OKHTTP_DEFAULT -> {
+                val clientForPlayback = if (forceNoCookies) {
+                    okHttpClient.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+                } else {
+                    okHttpClient
+                }
+                OkHttpDataSource.Factory(clientForPlayback).apply {
+                    if (extraProperties.isNotEmpty()) {
+                        setDefaultRequestProperties(extraProperties)
+                    }
+                    setUserAgent(ua)
+                }
+            }
+        }
+
+        val drmConfig = ClearKeyDrmHelper.parseChannelDrm(channel)
+        val managedDrmSession = ClearKeyDrmHelper.buildDrmSessionManager(drmConfig, httpFactory)
 
         val effectiveQuality = currentQualityMode
         val effectiveAmlogic = currentAmlogicEnabled
         val effectiveBuffer = currentBufferSizeMode
         val effectiveUseBuiltInHw = currentUseDeviceBuiltInHardware && effectiveAccel != DecoderAccelerationMode.SOFTWARE
+        // Asynchronous MediaCodec Queueing hanya diaktifkan eksplisit pada mode HW+ perangkat fisik (API 31+)
+        // dan dinonaktifkan pada emulator agar antrean asinkron virtual tidak menambah latensi video vs audio.
         val useAsyncMediaCodecQueueing =
             Build.VERSION.SDK_INT >= 31 &&
+                !isRunningOnEmulator &&
                 effectiveAccel == DecoderAccelerationMode.HARDWARE_PLUS &&
                 !disableAsyncQueueingForChannel
 
@@ -807,7 +987,23 @@ class ManagedPlayerInstance(
                 "quarantined=$quarantinedHwDecoders"
         )
 
+        val subtitleParserFactory = WePlayerSubtitleParserFactory()
+        val subtitleDecoderFactory = WePlayerSubtitleDecoderFactory()
+        val sourceFpsProvider: () -> Float = {
+            val fromMeta = parsedTsMeta?.videoFrameRateFps ?: 0f
+            when {
+                lockedNominalFps > 0f -> lockedNominalFps
+                fromMeta > 0f -> fromMeta
+                else -> 0f
+            }
+        }
+
         val audioCapabilities = AudioCapabilities.getCapabilities(context, AudioAttributes.DEFAULT, null)
+        val audioBufferSizeProvider = DefaultAudioTrackBufferSizeProvider.Builder()
+            .setMinPcmBufferDurationUs(if (isRunningOnEmulator) 120_000 else 80_000)
+            .setMaxPcmBufferDurationUs(250_000)
+            .setPcmBufferMultiplicationFactor(2)
+            .build()
         val renderersFactory = object : DefaultRenderersFactory(context) {
             override fun buildAudioSink(
                 context: Context,
@@ -817,7 +1013,8 @@ class ManagedPlayerInstance(
                 return DefaultAudioSink.Builder(context)
                     .setAudioCapabilities(audioCapabilities)
                     .setAudioProcessors(arrayOf(audioProcessor))
-                    .setEnableFloatOutput(true)
+                    .setAudioTrackBufferSizeProvider(audioBufferSizeProvider)
+                    .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                     .build()
             }
@@ -845,9 +1042,58 @@ class ManagedPlayerInstance(
                     out
                 )
             }
+
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>
+            ) {
+                super.buildVideoRenderers(
+                    context,
+                    extensionRendererMode,
+                    mediaCodecSelector,
+                    enableDecoderFallback,
+                    eventHandler,
+                    eventListener,
+                    allowedVideoJoiningTimeMs,
+                    out
+                )
+                for (i in out.indices) {
+                    if (out[i]::class.java == MediaCodecVideoRenderer::class.java) {
+                        val builder = MediaCodecVideoRenderer.Builder(context)
+                            .setCodecAdapterFactory(codecAdapterFactory)
+                            .setMediaCodecSelector(mediaCodecSelector)
+                            .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                            .setEnableDecoderFallback(enableDecoderFallback)
+                            .setEventHandler(eventHandler)
+                            .setEventListener(eventListener)
+                            .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+                        out[i] = BroadcastMediaCodecVideoRenderer(
+                            builder = builder,
+                            sourceFpsProvider = sourceFpsProvider,
+                            isCompatibilityMode = effectiveQuality == HardwareCodecQualityMode.COMPATIBILITY
+                        )
+                    }
+                }
+            }
+
+            override fun buildTextRenderers(
+                context: Context,
+                output: TextOutput,
+                outputLooper: Looper,
+                extensionRendererMode: Int,
+                out: ArrayList<Renderer>
+            ) {
+                out.add(TextRenderer(output, outputLooper, subtitleDecoderFactory))
+            }
         }.apply {
             setEnableDecoderFallback(true)
-            setAllowedVideoJoiningTimeMs(if (effectiveAmlogic) 6_000L else 5_000L)
+            setAllowedVideoJoiningTimeMs(if (effectiveAmlogic) 4_000L else 3_000L)
             if (useAsyncMediaCodecQueueing) {
                 forceEnableMediaCodecAsynchronousQueueing()
             } else if (Build.VERSION.SDK_INT >= 23) {
@@ -927,41 +1173,130 @@ class ManagedPlayerInstance(
 
         val upstreamBaseFactory = DefaultDataSource.Factory(context, httpFactory)
         val tappedDataSourceFactory = DataSource.Factory {
-            TsTapDataSource(upstreamBaseFactory.createDataSource()) { chunk ->
-                handleTappedTsChunk(chunk)
+            TsTapDataSource(
+                upstream = upstreamBaseFactory.createDataSource(),
+                shouldTapChunk = { !tsMetaParsedOnce || _teletextState.value.isOpen },
+                onByteCount = { count -> liveByteCounter.addAndGet(count) },
+                onTsChunk = { chunk -> handleTappedTsChunk(chunk) }
+            )
+        }
+
+        // Gunakan FLAG_ALLOW_NON_IDR_KEYFRAMES sejak awal agar stream open-GOP / intra-refresh langsung terkunci tanpa membeku,
+        // tetap TANPA FLAG_DETECT_ACCESS_UNITS agar field PAFF/MBAFF interlaced (1080i) tetap mulus dan tidak terpecah.
+        val tsPayloadFlags =
+            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
+        val tsSearchBytes = if (isLiveStream) maxOf(TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES, 225_600) else 600_000
+
+        val baseExtractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(!isLiveStream)
+            .setTextTrackTranscodingEnabled(true)
+            .setSubtitleParserFactory(subtitleParserFactory)
+            .setTsExtractorFlags(tsPayloadFlags)
+            .setTsExtractorTimestampSearchBytes(tsSearchBytes)
+
+        val extractorsFactory = ExtractorsFactory {
+            baseExtractorsFactory.createExtractors().map { ext ->
+                if (ext is TsExtractor) {
+                    TsExtractor(
+                        TsExtractor.MODE_MULTI_PMT,
+                        0,
+                        subtitleParserFactory,
+                        TimestampAdjuster(0L),
+                        WePlayerTsPayloadReaderFactory(tsPayloadFlags),
+                        tsSearchBytes
+                    )
+                } else ext
+            }.toTypedArray()
+        }
+
+        val defaultHlsExtractorFactory = DefaultHlsExtractorFactory(tsPayloadFlags, true)
+            .setSubtitleParserFactory(subtitleParserFactory)
+            .experimentalParseSubtitlesDuringExtraction(true)
+
+        val hlsExtractorFactory = object : HlsExtractorFactory {
+            override fun setSubtitleParserFactory(factory: androidx.media3.extractor.text.SubtitleParser.Factory): HlsExtractorFactory {
+                defaultHlsExtractorFactory.setSubtitleParserFactory(factory)
+                return this
+            }
+
+            override fun experimentalParseSubtitlesDuringExtraction(parseSubtitlesDuringExtraction: Boolean): HlsExtractorFactory {
+                defaultHlsExtractorFactory.experimentalParseSubtitlesDuringExtraction(parseSubtitlesDuringExtraction)
+                return this
+            }
+
+            override fun experimentalSetCodecsToParseWithinGopSampleDependencies(codecs: Int): HlsExtractorFactory {
+                defaultHlsExtractorFactory.experimentalSetCodecsToParseWithinGopSampleDependencies(codecs)
+                return this
+            }
+
+            override fun getOutputTextFormat(sourceTextFormat: Format): Format {
+                return defaultHlsExtractorFactory.getOutputTextFormat(sourceTextFormat)
+            }
+
+            override fun createExtractor(
+                uri: Uri,
+                format: Format,
+                muxedCaptionFormats: MutableList<Format>?,
+                timestampAdjuster: TimestampAdjuster,
+                responseHeaders: MutableMap<String, MutableList<String>>,
+                sniffingExtractorInput: ExtractorInput,
+                playerId: PlayerId
+            ): HlsMediaChunkExtractor {
+                val isTsSegment = FileTypes.inferFileTypeFromMimeType(format.sampleMimeType) == FileTypes.TS ||
+                    FileTypes.inferFileTypeFromUri(uri) == FileTypes.TS ||
+                    FileTypes.inferFileTypeFromResponseHeaders(responseHeaders) == FileTypes.TS
+                if (isTsSegment) {
+                    val tsExtractor = TsExtractor(
+                        TsExtractor.MODE_HLS,
+                        0,
+                        subtitleParserFactory,
+                        timestampAdjuster,
+                        WePlayerTsPayloadReaderFactory(tsPayloadFlags, muxedCaptionFormats ?: emptyList()),
+                        TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES
+                    )
+                    return BundledHlsMediaChunkExtractor(tsExtractor, format, timestampAdjuster)
+                }
+                return defaultHlsExtractorFactory.createExtractor(
+                    uri,
+                    format,
+                    muxedCaptionFormats,
+                    timestampAdjuster,
+                    responseHeaders,
+                    sniffingExtractorInput,
+                    playerId
+                )
             }
         }
 
-        // Izinkan non-IDR keyframes pada open-GOP MPEG-TS/HLS agar transisi channel & PTS discontinuity mulus tanpa beku
-        val tsFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-            DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS or
-            DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS
-
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(!isLiveStream)
-            .setTsExtractorFlags(tsFlags)
-            .setTsExtractorTimestampSearchBytes(
-                if (isLiveStream) TsExtractor.DEFAULT_TIMESTAMP_SEARCH_BYTES else 600_000
-            )
-
-        val loadErrorHandlingPolicy = DefaultLoadErrorHandlingPolicy(4)
+        val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
+            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                val cause = loadErrorInfo.exception
+                if (cause is HttpDataSource.InvalidResponseCodeException &&
+                    HttpRetryStrategy.isFastFailLoadPolicyHttpCode(cause.responseCode)
+                ) {
+                    return C.TIME_UNSET
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
 
         val mediaSourceFactory = if (resolved.mimeType == MimeTypes.APPLICATION_M3U8) {
             HlsMediaSource.Factory(tappedDataSourceFactory)
-                .setExtractorFactory(DefaultHlsExtractorFactory(tsFlags, true))
-                .setAllowChunklessPreparation(true)
+                .setExtractorFactory(hlsExtractorFactory)
+                .setAllowChunklessPreparation(containerFallbackAttempt == 0)
                 .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                 .apply {
-                    if (localClearKeyManager != null) {
-                        setDrmSessionManagerProvider { localClearKeyManager }
+                    if (managedDrmSession != null) {
+                        setDrmSessionManagerProvider { managedDrmSession }
                     }
                 }
         } else {
             DefaultMediaSourceFactory(tappedDataSourceFactory, extractorsFactory)
                 .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
                 .apply {
-                    if (localClearKeyManager != null) {
-                        setDrmSessionManagerProvider { localClearKeyManager }
+                    if (managedDrmSession != null) {
+                        setDrmSessionManagerProvider { managedDrmSession }
                     }
                 }
         }
@@ -974,11 +1309,10 @@ class ManagedPlayerInstance(
                 effectiveBuffer.playbackMs,
                 effectiveBuffer.rebufferMs
             )
-            .setBackBuffer(5_000, false)
+            .setBackBuffer(if (isLiveStream) 0 else 5_000, false)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
-        measuredRenderedFps = 0f
         lockedNominalFps = 0f
         lastTrackVideoBitrateBps = 0
         lastTrackAudioBitrateBps = 0
@@ -986,11 +1320,18 @@ class ManagedPlayerInstance(
         val bandwidthMeter = DefaultBandwidthMeter.Builder(context).build()
         activeBandwidthMeter = bandwidthMeter
 
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
         val player = ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setBandwidthMeter(bandwidthMeter)
+            .setAudioAttributes(audioAttributes, true)
+            .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
@@ -1006,7 +1347,7 @@ class ManagedPlayerInstance(
             mediaItemBuilder.setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
                     .setTargetOffsetMs(effectiveBuffer.liveTargetOffsetMs)
-                    .setMinOffsetMs((effectiveBuffer.playbackMs / 2L).coerceAtLeast(500L))
+                    .setMinOffsetMs((effectiveBuffer.playbackMs / 2L).coerceAtLeast(250L))
                     .setMaxOffsetMs(effectiveBuffer.liveMaxOffsetMs)
                     .setMinPlaybackSpeed(1.0f)
                     .setMaxPlaybackSpeed(1.0f)
@@ -1034,6 +1375,7 @@ class ManagedPlayerInstance(
                         syncMediaSession(PlaybackState.STATE_BUFFERING)
                     }
                     Player.STATE_READY -> {
+                        hasReachedReadyThisLoad = true
                         _errorMessage.value = null
                         _playbackStatus.value = StreamPlaybackStatus.LIVE
                         _statusDetail.value = "Live"
@@ -1116,63 +1458,26 @@ class ManagedPlayerInstance(
 
             override fun onPlayerError(error: PlaybackException) {
                 val httpCode = findInvalidResponseCode(error)
-                if (httpCode != null && httpCode in setOf(400, 401, 403, 406) && retryAttempt < 3) {
-                    val nextAttempt = retryAttempt + 1
-                    val nextResolved: ResolvedStream
-                    val nextNoCookies: Boolean
-                    when {
-                        nextAttempt == 1 && channel.userAgent.isNotBlank() && !forceNoCookies -> {
-                            // Pertahankan HTTP User-Agent kustom dari playlist pada percobaan ulang pertama
-                            nextResolved = resolved.copy(resolvedUrl = resolved.originalUrl)
-                            nextNoCookies = true
-                        }
-                        nextAttempt == 1 -> {
-                            val keptRef = resolved.headers["Referer"]
-                            val h = buildMap<String, String> {
-                                put("User-Agent", "VLC/3.0.20 LibVLC/3.0.20")
-                                put("Accept", "*/*")
-                                if (!keptRef.isNullOrBlank()) put("Referer", keptRef)
-                            }
-                            nextResolved = resolved.copy(
-                                resolvedUrl = resolved.originalUrl,
-                                headers = h
-                            )
-                            nextNoCookies = false
-                        }
-                        nextAttempt == 2 -> {
-                            nextResolved = resolved.copy(
-                                resolvedUrl = resolved.originalUrl,
-                                headers = mapOf(
-                                    "User-Agent" to "Lavf/60.16.100",
-                                    "Accept" to "*/*"
-                                )
-                            )
-                            nextNoCookies = true
-                        }
-                        else -> {
-                            nextResolved = resolved.copy(
-                                resolvedUrl = resolved.originalUrl,
-                                mimeType = null,
-                                headers = mapOf(
-                                    "User-Agent" to "Dalvik/2.1.0 (Linux; U; Android 13)",
-                                    "Accept" to "*/*"
-                                )
-                            )
-                            nextNoCookies = true
-                        }
-                    }
-                    lastResolvedStream = nextResolved
+                val retryPlan = HttpRetryStrategy.nextPlanForHttpError(
+                    httpCode = httpCode,
+                    currentRetryAttempt = retryAttempt,
+                    channel = channel,
+                    resolved = resolved
+                )
+                if (retryPlan != null) {
+                    lastResolvedStream = retryPlan.resolved
                     loadJob?.cancel()
                     loadJob = scope.launch {
                         prepareExoPlayer(
                             channel = channel,
-                            resolved = nextResolved,
+                            resolved = retryPlan.resolved,
                             decoder = decoder,
                             preferAudioDescription = preferAudioDescription,
-                            retryAttempt = nextAttempt,
+                            retryAttempt = retryPlan.nextAttempt,
                             containerFallbackAttempt = containerFallbackAttempt,
-                            forceNoCookies = nextNoCookies,
-                            isLiveStream = isLiveStream
+                            forceNoCookies = retryPlan.forceNoCookies,
+                            isLiveStream = isLiveStream,
+                            httpTransportMode = retryPlan.transportMode
                         )
                     }
                     return
@@ -1192,7 +1497,8 @@ class ManagedPlayerInstance(
                             retryAttempt = nextAttempt,
                             containerFallbackAttempt = containerFallbackAttempt,
                             forceNoCookies = forceNoCookies,
-                            isLiveStream = isLiveStream
+                            isLiveStream = isLiveStream,
+                            httpTransportMode = httpTransportMode
                         )
                     }
                     return
@@ -1232,7 +1538,8 @@ class ManagedPlayerInstance(
                             retryAttempt = retryAttempt,
                             containerFallbackAttempt = containerFallbackAttempt + 1,
                             forceNoCookies = forceNoCookies,
-                            isLiveStream = isLiveStream
+                            isLiveStream = isLiveStream,
+                            httpTransportMode = httpTransportMode
                         )
                     }
                     return
@@ -1290,13 +1597,21 @@ class ManagedPlayerInstance(
                         containerFallbackAttempt = containerFallbackAttempt,
                         forceNoCookies = forceNoCookies,
                         isLiveStream = isLiveStream,
-                        explicitFailedCodecName = codecErrorInfo.decoderName
+                        explicitFailedCodecName = codecErrorInfo.decoderName,
+                        httpTransportMode = httpTransportMode
                     )
                     return
                 }
 
-                // Progressive auto-reconnect on live stream network/decoder errors
-                if (isLiveStream && activeAutoReconnectCount < MAX_AUTO_RECONNECT) {
+                // Progressive auto-reconnect on transient live stream errors (never infinite-loop initial 401/403 denials)
+                val allowAutoReconnect = HttpRetryStrategy.shouldAutoReconnectOnError(
+                    isLiveStream = isLiveStream,
+                    httpCode = httpCode,
+                    hasReachedReadyThisLoad = hasReachedReadyThisLoad,
+                    activeAutoReconnectCount = activeAutoReconnectCount,
+                    maxAutoReconnect = MAX_AUTO_RECONNECT
+                )
+                if (allowAutoReconnect) {
                     val causeText = if (httpCode != null) "HTTP $httpCode" else error.errorCodeName
                     scheduleAutoReconnect("Gangguan jaringan/dekoder ($causeText)")
                     return
@@ -1306,7 +1621,7 @@ class ManagedPlayerInstance(
                 _playbackStatus.value = StreamPlaybackStatus.FAILED
                 syncMediaSession(PlaybackState.STATE_ERROR)
                 val finalErr = if (httpCode != null) {
-                    "Server menolak akses stream (HTTP $httpCode)"
+                    "Server menolak akses stream (HTTP $httpCode) — periksa header/token atau ganti dekoder"
                 } else {
                     "Playback error (${error.errorCodeName}): ${error.message ?: "Stream tidak tersedia"}"
                 }
@@ -1379,11 +1694,11 @@ class ManagedPlayerInstance(
                 droppedFrames: Int,
                 elapsedMs: Long
             ) {
-                val inGrace = (SystemClock.elapsedRealtime() - lastDiscontinuityAtMs) < 3_000L
-                if (!inGrace && droppedFrames >= 25 && elapsedMs in 1L..5_000L) {
+                val inGrace = (SystemClock.elapsedRealtime() - lastDiscontinuityAtMs) < 6_000L
+                if (!inGrace && droppedFrames >= 45 && elapsedMs in 1L..5_000L) {
                     val bursts = consecutiveDropBursts.incrementAndGet()
                     Log.w(TAG, "High frame drop burst #$bursts: $droppedFrames frames in ${elapsedMs}ms (decoder=$activeVideoDecoderName)")
-                    if (bursts >= 2 && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
+                    if (bursts >= 3 && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
                         triggerHardwareFallback(
                             reason = "Frame drop tinggi ($droppedFrames frame) pada dekoder hardware",
                             channel = channel,
@@ -1394,10 +1709,11 @@ class ManagedPlayerInstance(
                             containerFallbackAttempt = containerFallbackAttempt,
                             forceNoCookies = forceNoCookies,
                             isLiveStream = isLiveStream,
-                            explicitFailedCodecName = activeVideoDecoderName
+                            explicitFailedCodecName = activeVideoDecoderName,
+                            httpTransportMode = httpTransportMode
                         )
                     }
-                } else if (droppedFrames < 10) {
+                } else if (droppedFrames < 15) {
                     consecutiveDropBursts.set(0)
                 }
             }
@@ -1442,7 +1758,8 @@ class ManagedPlayerInstance(
             retryAttempt = retryAttempt,
             containerFallbackAttempt = containerFallbackAttempt,
             forceNoCookies = forceNoCookies,
-            isLiveStream = isLiveStream
+            isLiveStream = isLiveStream,
+            httpTransportMode = httpTransportMode
         )
     }
 
@@ -1456,7 +1773,8 @@ class ManagedPlayerInstance(
         containerFallbackAttempt: Int,
         forceNoCookies: Boolean,
         isLiveStream: Boolean,
-        explicitFailedCodecName: String?
+        explicitFailedCodecName: String?,
+        httpTransportMode: HttpTransportMode = HttpTransportMode.OKHTTP_DEFAULT
     ) {
         val candidateToQuarantine = explicitFailedCodecName?.takeIf { it.isNotBlank() && it != "-" }
             ?: activeVideoDecoderName.takeIf { it.isNotBlank() && it != "-" }
@@ -1499,7 +1817,8 @@ class ManagedPlayerInstance(
                     containerFallbackAttempt = containerFallbackAttempt,
                     forceNoCookies = forceNoCookies,
                     isLiveStream = isLiveStream,
-                    sessionAccelerationOverride = nextMode
+                    sessionAccelerationOverride = nextMode,
+                    httpTransportMode = httpTransportMode
                 )
             }
         }
@@ -1549,17 +1868,23 @@ class ManagedPlayerInstance(
         retryAttempt: Int,
         containerFallbackAttempt: Int,
         forceNoCookies: Boolean,
-        isLiveStream: Boolean
+        isLiveStream: Boolean,
+        httpTransportMode: HttpTransportMode = HttpTransportMode.OKHTTP_DEFAULT
     ) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
             var lastFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+            var lastDropped = player.videoDecoderCounters?.droppedBufferCount ?: 0
             var lastPos = player.currentPosition
             var lastBytes = liveByteCounter.get()
             var videoFrozenSec = 0
+            var stutterSec = 0
+            var zeroFrameReadySec = 0
+            var swSeekRecoveryAttempted = false
             var networkStagnantSec = 0
             var bufferingSec = 0
             var stableSec = 0
+            var lastLiveEdgeSnapAtMs = 0L
 
             while (isActive && _exoPlayer.value === player && currentChannel?.id == channel.id) {
                 delay(1_000L)
@@ -1573,6 +1898,8 @@ class ManagedPlayerInstance(
                 if (pbState == Player.STATE_BUFFERING && player.playWhenReady) {
                     bufferingSec++
                     videoFrozenSec = 0
+                    stutterSec = 0
+                    zeroFrameReadySec = 0
                     networkStagnantSec = 0
                     stableSec = 0
                     if (isLiveStream && bufferingSec >= maxBufferingSec) {
@@ -1582,19 +1909,36 @@ class ManagedPlayerInstance(
                 } else if (pbState == Player.STATE_READY && player.isPlaying && !inGrace) {
                     bufferingSec = 0
                     val curFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
+                    val curDropped = player.videoDecoderCounters?.droppedBufferCount ?: 0
                     val curPos = player.currentPosition
                     val curBytes = liveByteCounter.get()
                     val hasVideo = !channel.isRadio && (player.videoFormat != null || _techInfo.value.height > 0)
 
-                    val videoFroze = hasVideo && curFrames > 0 && curFrames == lastFrames
+                    if (hasVideo && curFrames == 0) {
+                        zeroFrameReadySec++
+                    } else {
+                        zeroFrameReadySec = 0
+                    }
+
                     val streamAdvancing = curPos != lastPos || curBytes != lastBytes
+                    val frameDelta = (curFrames - lastFrames).coerceAtLeast(0)
+                    val dropDelta = (curDropped - lastDropped).coerceAtLeast(0)
+                    val videoFroze = PlaybackSyncPolicy.isVideoFrozen(
+                        hasVideo = hasVideo,
+                        renderedFrames = curFrames,
+                        previousRenderedFrames = lastFrames,
+                        zeroFrameReadySeconds = zeroFrameReadySec
+                    )
+                    val severeStutter = hasVideo && streamAdvancing && !videoFroze &&
+                        ((curFrames > 0 && frameDelta in 1..4) || dropDelta >= 15)
 
                     if (videoFroze && streamAdvancing && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
                         videoFrozenSec++
+                        stutterSec = 0
                         stableSec = 0
                         if (videoFrozenSec >= 4) {
                             triggerHardwareFallback(
-                                reason = "Video membeku (HW decode macet)",
+                                reason = if (curFrames == 0) "Visual gagal merender frame awal" else "Video membeku (HW decode macet)",
                                 channel = channel,
                                 resolved = resolved,
                                 decoder = decoder,
@@ -1603,13 +1947,47 @@ class ManagedPlayerInstance(
                                 containerFallbackAttempt = containerFallbackAttempt,
                                 forceNoCookies = forceNoCookies,
                                 isLiveStream = isLiveStream,
-                                explicitFailedCodecName = activeVideoDecoderName
+                                explicitFailedCodecName = activeVideoDecoderName,
+                                httpTransportMode = httpTransportMode
                             )
+                            break
+                        }
+                    } else if (severeStutter && effectiveAccel != DecoderAccelerationMode.SOFTWARE) {
+                        stutterSec++
+                        videoFrozenSec = 0
+                        stableSec = 0
+                        if (stutterSec >= 6) {
+                            triggerHardwareFallback(
+                                reason = "Video tersendat (${frameDelta} fps / drop $dropDelta) pada dekoder hardware",
+                                channel = channel,
+                                resolved = resolved,
+                                decoder = decoder,
+                                preferAudioDescription = preferAudioDescription,
+                                retryAttempt = retryAttempt,
+                                containerFallbackAttempt = containerFallbackAttempt,
+                                forceNoCookies = forceNoCookies,
+                                isLiveStream = isLiveStream,
+                                explicitFailedCodecName = activeVideoDecoderName,
+                                httpTransportMode = httpTransportMode
+                            )
+                            break
+                        }
+                    } else if (videoFroze && streamAdvancing && effectiveAccel == DecoderAccelerationMode.SOFTWARE) {
+                        videoFrozenSec++
+                        stutterSec = 0
+                        stableSec = 0
+                        if (videoFrozenSec == 3 && !swSeekRecoveryAttempted && isLiveStream) {
+                            swSeekRecoveryAttempted = true
+                            Log.w(TAG, "SW video membeku — sinkronkan ulang posisi live ke keyframe terbaru")
+                            runCatching { player.seekToDefaultPosition() }
+                        } else if (videoFrozenSec >= 6 && isLiveStream) {
+                            scheduleAutoReconnect("Visual membeku pada dekoder software")
                             break
                         }
                     } else if (videoFroze || (isLiveStream && !streamAdvancing)) {
                         networkStagnantSec++
                         videoFrozenSec = if (videoFroze) videoFrozenSec + 1 else 0
+                        stutterSec = 0
                         stableSec = 0
                         if (networkStagnantSec >= 7 && isLiveStream) {
                             scheduleAutoReconnect(
@@ -1619,19 +1997,42 @@ class ManagedPlayerInstance(
                         }
                     } else {
                         videoFrozenSec = 0
+                        stutterSec = 0
                         networkStagnantSec = 0
                         stableSec++
-                        if (stableSec >= 5 && activeAutoReconnectCount > 0) {
-                            activeAutoReconnectCount = 0
-                            _reconnectAttempt.value = 0
+                        if (stableSec >= 5) {
+                            swSeekRecoveryAttempted = false
+                            if (activeAutoReconnectCount > 0) {
+                                activeAutoReconnectCount = 0
+                                _reconnectAttempt.value = 0
+                            }
+                        }
+                        // Kejar ujung siaran hanya jika offset live benar-benar tertinggal jauh (>25 dtk)
+                        // agar pergantian segmen HLS normal (4-10 dtk) tidak memicu seek ulang berkala.
+                        val nowMs = SystemClock.elapsedRealtime()
+                        val liveOffsetMs = if (isLiveStream && player.isCurrentMediaItemLive) {
+                            player.currentLiveOffset
+                        } else {
+                            C.TIME_UNSET
+                        }
+                        val runawayThresholdMs = maxOf(currentBufferSizeMode.liveMaxOffsetMs * 2L + 12_000L, 25_000L)
+                        if (liveOffsetMs != C.TIME_UNSET &&
+                            liveOffsetMs > runawayThresholdMs &&
+                            (nowMs - lastLiveEdgeSnapAtMs) > 30_000L
+                        ) {
+                            lastLiveEdgeSnapAtMs = nowMs
+                            Log.d(TAG, "Live drift ${liveOffsetMs}ms > batas ${runawayThresholdMs}ms; kejar tepi siaran langsung")
+                            runCatching { player.seekToDefaultPosition() }
                         }
                     }
                     lastFrames = curFrames
+                    lastDropped = curDropped
                     lastPos = curPos
                     lastBytes = curBytes
                 } else {
                     bufferingSec = 0
                     videoFrozenSec = 0
+                    zeroFrameReadySec = 0
                     networkStagnantSec = 0
                 }
             }
@@ -1641,30 +2042,8 @@ class ManagedPlayerInstance(
     private fun startTelemetryPolling(player: ExoPlayer, drmLabel: String) {
         telemetryJob?.cancel()
         telemetryJob = scope.launch {
-            var prevTickMs = SystemClock.elapsedRealtime()
-            var prevRenderedFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: 0
-
             while (isActive && _exoPlayer.value === player) {
                 delay(1500L)
-                val nowMs = SystemClock.elapsedRealtime()
-                val elapsedMs = (nowMs - prevTickMs).coerceAtLeast(1L)
-
-                val curFrames = player.videoDecoderCounters?.renderedOutputBufferCount ?: prevRenderedFrames
-                val frameDelta = (curFrames - prevRenderedFrames).coerceAtLeast(0)
-                if (lockedNominalFps <= 0f && player.isPlaying && player.playbackState == Player.STATE_READY && frameDelta > 0) {
-                    val rawFps = (frameDelta * 1000f) / elapsedMs.toFloat()
-                    if (rawFps in 10f..125f) {
-                        measuredRenderedFps = if (measuredRenderedFps <= 0f) {
-                            rawFps
-                        } else {
-                            (measuredRenderedFps * 0.55f) + (rawFps * 0.45f)
-                        }
-                    }
-                }
-
-                prevTickMs = nowMs
-                prevRenderedFrames = curFrames
-
                 updateTracksAndTech(player, drmLabel)
             }
         }
@@ -1763,14 +2142,15 @@ class ManagedPlayerInstance(
         val height = (vFmt?.height ?: selectedVideo?.height ?: 0).coerceAtLeast(0)
         val tsMeta = parsedTsMeta
 
-        // Lock nominal broadcast FPS once established so built-in hardware playback readout stays steady
+        // Tampilkan & kunci frame rate murni dari sumber siaran (VUI SPS/VPS/MPEG-2/PES PTS),
+        // BUKAN dari FPS render bawaan pemutar aplikasi.
         val candidateFps = listOf(
             vFmt?.frameRate?.takeIf { it > 0f } ?: 0f,
             selectedVideo?.frameRate?.takeIf { it > 0f } ?: 0f,
             tsMeta?.videoFrameRateFps?.takeIf { it > 0f } ?: 0f
-        ).firstOrNull { it > 0f } ?: snapBroadcastFps(measuredRenderedFps)
+        ).firstOrNull { it > 0f } ?: 0f
 
-        if (lockedNominalFps <= 0f && candidateFps > 0f) {
+        if (candidateFps > 0f) {
             lockedNominalFps = snapBroadcastFps(candidateFps)
         }
         val fps = if (lockedNominalFps > 0f) lockedNominalFps else 0f
@@ -1823,8 +2203,8 @@ class ManagedPlayerInstance(
             audioChannels = channels,
             audioChannelMode = audioProcessor.mode,
             hasAudioDescription = aList.any { it.isAudioDescription },
-            subtitleStandards = sList.map { it.standardTag }.distinct(),
-            hasTeletext = sList.any { it.isTeletext },
+            subtitleStandards = (sList.map { it.standardTag } + tsMeta?.detectedSubtitleStandards.orEmpty()).distinct(),
+            hasTeletext = sList.any { it.isTeletext } || (tsMeta?.detectedSubtitleStandards?.contains("Teletext") == true),
             drmScheme = drmLabel,
             droppedFrames = player.videoDecoderCounters?.droppedBufferCount ?: 0,
             bufferedMs = player.totalBufferedDuration,
@@ -1880,7 +2260,7 @@ class ManagedPlayerInstance(
                         if (stream != null && !contentType.contains("mpegurl")) {
                             val collected = java.io.ByteArrayOutputStream()
                             val buf = ByteArray(16 * 1024)
-                            while (collected.size() < 240 * 1024) {
+                            while (collected.size() < 384 * 1024) {
                                 val r = stream.read(buf)
                                 if (r <= 0) break
                                 collected.write(buf, 0, r)
@@ -1888,6 +2268,9 @@ class ManagedPlayerInstance(
                             val parsed = StreamMediaMetadataExtractor.parseTsSegment(collected.toByteArray())
                             if (parsed.videoPid != null || parsed.audioPid != null) {
                                 parsedTsMeta = parsed
+                                if (parsed.videoFrameRateFps != null && parsed.videoFrameRateFps > 0f && lockedNominalFps <= 0f) {
+                                    lockedNominalFps = snapBroadcastFps(parsed.videoFrameRateFps)
+                                }
                             }
                         }
                     }
@@ -1901,16 +2284,19 @@ class ManagedPlayerInstance(
         val label = fmt.label.orEmpty().lowercase()
         val codecs = fmt.codecs.orEmpty().lowercase()
         return when {
+            mime == WePlayerSubtitleMimeTypes.APPLICATION_ARIB_B24 || label.contains("b24") -> "ARIB STD-B24"
+            mime == WePlayerSubtitleMimeTypes.APPLICATION_ARIB_TTML ||
+                label.contains("b27") ||
+                codecs.contains("arib") ||
+                (fmt.language.equals("ja", true) && WePlayerSubtitleMimeTypes.isTtmlVariant(mime)) -> "ARIB STD-B27"
             mime == MimeTypes.APPLICATION_DVBSUBS || label.contains("dvb") -> "DVB Subtitle"
-            mime == MimeTypes.APPLICATION_CEA608 || mime == MimeTypes.APPLICATION_MP4CEA608 -> "CEA-608"
-            mime == MimeTypes.APPLICATION_CEA708 -> "CEA-708"
-            mime == MimeTypes.APPLICATION_TTML -> when {
+            mime == MimeTypes.APPLICATION_CEA608 || mime == MimeTypes.APPLICATION_MP4CEA608 || label.contains("608") -> "CEA-608"
+            mime == MimeTypes.APPLICATION_CEA708 || label.contains("708") -> "CEA-708"
+            mime == WePlayerSubtitleMimeTypes.APPLICATION_EBUTTD || label.contains("ebu") -> "EBU-TT-D"
+            mime == WePlayerSubtitleMimeTypes.APPLICATION_IMSC1 ||
                 codecs.contains("im1t") || codecs.contains("im1i") || label.contains("imsc") -> "TTML / IMSC 1.1"
-                label.contains("ebu") -> "EBU-TT-D"
-                else -> "TTML / EBU-TT-D"
-            }
-            label.contains("arib") || label.contains("b24") || label.contains("b27") ||
-                fmt.language.equals("ja", true) && mime.contains("ttml") -> "ARIB STD-B24 / B27"
+            WePlayerSubtitleMimeTypes.isTtmlVariant(mime) -> "TTML / EBU-TT-D"
+            label.contains("arib") -> "ARIB STD-B24 / B27"
             mime.contains("teletext") || label.contains("teletext") || label.contains("ttx") -> "Teletext"
             mime == MimeTypes.TEXT_VTT -> "WebVTT"
             mime == MimeTypes.APPLICATION_SUBRIP -> "SubRip (SRT)"
@@ -2051,18 +2437,17 @@ class ManagedPlayerInstance(
 
     private fun handleTappedTsChunk(chunk: ByteArray) {
         if (chunk.isEmpty()) return
-        liveByteCounter.addAndGet(chunk.size.toLong())
 
-        // Capture up to 320 KB once per stream to inspect PAT/PMT/PIDs/ES Content Bitrate/PTS delay without a second HTTP connection
+        // Capture TS header / SPS VUI / PTS cadence once per stream without second HTTP connection
         if (!tsMetaParsedOnce) {
             var batchToParse: ByteArray? = null
             synchronized(tsMetaLock) {
                 if (!tsMetaParsedOnce) {
-                    if (tsMetaCaptureBuffer.size() < 320 * 1024) {
-                        val space = (320 * 1024) - tsMetaCaptureBuffer.size()
+                    if (tsMetaCaptureBuffer.size() < 448 * 1024) {
+                        val space = (448 * 1024) - tsMetaCaptureBuffer.size()
                         tsMetaCaptureBuffer.write(chunk, 0, minOf(chunk.size, space))
                     }
-                    if (tsMetaCaptureBuffer.size() >= 256 * 1024) {
+                    if (tsMetaCaptureBuffer.size() >= 384 * 1024) {
                         tsMetaParsedOnce = true
                         batchToParse = tsMetaCaptureBuffer.toByteArray()
                         tsMetaCaptureBuffer.reset()
@@ -2076,6 +2461,9 @@ class ManagedPlayerInstance(
                         val parsed = StreamMediaMetadataExtractor.parseTsSegment(bytes)
                         if (parsed.videoPid != null || parsed.audioPid != null) {
                             parsedTsMeta = parsed
+                            if (parsed.videoFrameRateFps != null && parsed.videoFrameRateFps > 0f && lockedNominalFps <= 0f) {
+                                lockedNominalFps = snapBroadcastFps(parsed.videoFrameRateFps)
+                            }
                         }
                     }
                 }
@@ -2197,12 +2585,7 @@ class ManagedPlayerInstance(
     }
 
     private fun snapBroadcastFps(rawFps: Float): Float {
-        if (rawFps <= 0f) return 0f
-        val standards = floatArrayOf(23.976f, 24f, 25f, 29.97f, 30f, 50f, 59.94f, 60f)
-        for (std in standards) {
-            if (abs(rawFps - std) <= 0.85f) return std
-        }
-        return rawFps.roundToInt().toFloat().coerceAtLeast(1f)
+        return StreamMediaMetadataExtractor.snapSourceBroadcastFps(rawFps)
     }
 
     companion object {
@@ -2441,6 +2824,8 @@ class ManagedPlayerInstance(
     }
 
     private fun releaseLegacyOnly() {
+        legacyIsPrepared = false
+        legacyVideoRendered = false
         runCatching { androidMediaPlayer?.setSurface(null) }
         runCatching { androidMediaPlayer?.stop() }
         runCatching { androidMediaPlayer?.release() }
@@ -2448,9 +2833,167 @@ class ManagedPlayerInstance(
     }
 }
 
+object PlaybackSyncPolicy {
+    const val OUTPUT_DROP_LATE_THRESHOLD_US: Long = -32_000L
+    const val KEYFRAME_DROP_LATE_THRESHOLD_US: Long = -1_500_000L
+    const val FORCE_RENDER_LATE_THRESHOLD_US: Long = -30_000L
+    const val FORCE_RENDER_MAX_ELAPSED_US: Long = 75_000L
+
+    fun shouldDropVideoOutputFrame(earlyUs: Long, isLastBuffer: Boolean): Boolean {
+        return earlyUs < OUTPUT_DROP_LATE_THRESHOLD_US && !isLastBuffer
+    }
+
+    fun shouldDropVideoToKeyframe(earlyUs: Long, isLastBuffer: Boolean): Boolean {
+        return earlyUs < KEYFRAME_DROP_LATE_THRESHOLD_US && !isLastBuffer
+    }
+
+    fun shouldForceRenderVideoFrame(earlyUs: Long, elapsedSinceLastRenderUs: Long): Boolean {
+        return earlyUs < FORCE_RENDER_LATE_THRESHOLD_US && elapsedSinceLastRenderUs > FORCE_RENDER_MAX_ELAPSED_US
+    }
+
+    fun isVideoFrozen(
+        hasVideo: Boolean,
+        renderedFrames: Int,
+        previousRenderedFrames: Int,
+        zeroFrameReadySeconds: Int
+    ): Boolean {
+        if (!hasVideo) return false
+        return (renderedFrames > 0 && renderedFrames == previousRenderedFrames) ||
+            (renderedFrames == 0 && zeroFrameReadySeconds >= 3)
+    }
+
+    fun isEmulatorEnvironment(
+        fingerprint: String? = Build.FINGERPRINT,
+        hardware: String? = Build.HARDWARE,
+        model: String? = Build.MODEL,
+        product: String? = Build.PRODUCT,
+        brand: String? = Build.BRAND,
+        device: String? = Build.DEVICE,
+        manufacturer: String? = Build.MANUFACTURER
+    ): Boolean {
+        val fp = fingerprint.orEmpty().lowercase()
+        val hw = hardware.orEmpty().lowercase()
+        val mdl = model.orEmpty().lowercase()
+        val prd = product.orEmpty().lowercase()
+        val brd = brand.orEmpty().lowercase()
+        val dev = device.orEmpty().lowercase()
+        val mfg = manufacturer.orEmpty().lowercase()
+        return fp.startsWith("generic") ||
+            fp.contains("vbox") ||
+            hw.contains("goldfish") ||
+            hw.contains("ranchu") ||
+            hw.contains("cutf") ||
+            mdl.contains("google_sdk") ||
+            mdl.contains("emulator") ||
+            mdl.contains("android sdk built for") ||
+            mdl.contains("cuttlefish") ||
+            prd.contains("sdk_gphone") ||
+            prd.contains("sdk_x86") ||
+            prd.contains("vbox86p") ||
+            prd.contains("emulator") ||
+            prd.contains("cf_x86") ||
+            prd.contains("cf_arm") ||
+            dev.startsWith("generic") ||
+            dev.contains("emu64") ||
+            dev.contains("vsoc_") ||
+            (brd.startsWith("generic") && dev.startsWith("generic")) ||
+            mfg.contains("genymotion")
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class BroadcastMediaCodecVideoRenderer(
+    builder: MediaCodecVideoRenderer.Builder,
+    private val sourceFpsProvider: () -> Float,
+    private val isCompatibilityMode: Boolean
+) : MediaCodecVideoRenderer(builder) {
+
+    override fun getMediaFormat(
+        format: Format,
+        codecMimeType: String,
+        codecMaxValues: CodecMaxValues,
+        codecOperatingRate: Float,
+        deviceNeedsNoPostProcessWorkaround: Boolean,
+        tunnelingAudioSessionId: Int
+    ): MediaFormat {
+        val mf = super.getMediaFormat(
+            format,
+            codecMimeType,
+            codecMaxValues,
+            codecOperatingRate,
+            deviceNeedsNoPostProcessWorkaround,
+            tunnelingAudioSessionId
+        )
+        val sourceFps = if (format.frameRate > 0f) format.frameRate else sourceFpsProvider()
+        if (sourceFps > 0f && !mf.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+            mf.setFloat(MediaFormat.KEY_FRAME_RATE, sourceFps)
+        }
+        if (Build.VERSION.SDK_INT >= 30 &&
+            !isCompatibilityMode &&
+            !PlaybackSyncPolicy.isEmulatorEnvironment() &&
+            !codecMimeType.contains("mpeg2", ignoreCase = true) &&
+            !mf.containsKey(MediaFormat.KEY_LOW_LATENCY)
+        ) {
+            mf.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            if (!mf.containsKey(MediaFormat.KEY_PRIORITY)) {
+                mf.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            }
+            if (!isCompatibilityMode &&
+                codecOperatingRate <= 0f &&
+                !mf.containsKey(MediaFormat.KEY_OPERATING_RATE)
+            ) {
+                val headroomRate = if (sourceFps > 0f) {
+                    maxOf(sourceFps * 2f, 60f).coerceAtMost(120f)
+                } else {
+                    60f
+                }
+                mf.setFloat(MediaFormat.KEY_OPERATING_RATE, headroomRate)
+            }
+        }
+        return mf
+    }
+
+    override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+        val sourceFps = if (format.frameRate > 0f) format.frameRate else sourceFpsProvider()
+        val effectiveFormat = if (format.frameRate <= 0f && sourceFps > 0f) {
+            format.buildUpon().setFrameRate(sourceFps).build()
+        } else {
+            format
+        }
+        super.onOutputFormatChanged(effectiveFormat, mediaFormat)
+    }
+
+    override fun shouldDropOutputBuffer(
+        earlyUs: Long,
+        elapsedRealtimeUs: Long,
+        isLastBuffer: Boolean
+    ): Boolean {
+        return PlaybackSyncPolicy.shouldDropVideoOutputFrame(earlyUs, isLastBuffer)
+    }
+
+    override fun shouldDropBuffersToKeyframe(
+        earlyUs: Long,
+        elapsedRealtimeUs: Long,
+        isLastBuffer: Boolean
+    ): Boolean {
+        return PlaybackSyncPolicy.shouldDropVideoToKeyframe(earlyUs, isLastBuffer)
+    }
+
+    override fun shouldForceRenderOutputBuffer(
+        earlyUs: Long,
+        elapsedSinceLastRenderUs: Long
+    ): Boolean {
+        return PlaybackSyncPolicy.shouldForceRenderVideoFrame(earlyUs, elapsedSinceLastRenderUs)
+    }
+}
+
 @OptIn(UnstableApi::class)
 private class TsTapDataSource(
     private val upstream: DataSource,
+    private val shouldTapChunk: () -> Boolean,
+    private val onByteCount: (Long) -> Unit,
     private val onTsChunk: (ByteArray) -> Unit
 ) : DataSource {
 
@@ -2468,13 +3011,16 @@ private class TsTapDataSource(
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         val bytesRead = upstream.read(buffer, offset, length)
         if (bytesRead > 0) {
-            if (looksLikeTs == null) {
-                looksLikeTs = detectTsSignature(buffer, offset, bytesRead)
-            }
-            if (looksLikeTs == true) {
-                val copy = ByteArray(bytesRead)
-                System.arraycopy(buffer, offset, copy, 0, bytesRead)
-                onTsChunk(copy)
+            onByteCount(bytesRead.toLong())
+            if (shouldTapChunk()) {
+                if (looksLikeTs == null) {
+                    looksLikeTs = detectTsSignature(buffer, offset, bytesRead)
+                }
+                if (looksLikeTs == true) {
+                    val copy = ByteArray(bytesRead)
+                    System.arraycopy(buffer, offset, copy, 0, bytesRead)
+                    onTsChunk(copy)
+                }
             }
         }
         return bytesRead

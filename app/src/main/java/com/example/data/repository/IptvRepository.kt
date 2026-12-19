@@ -32,6 +32,12 @@ import com.example.player.HttpNetworkHelper
 import java.io.ByteArrayInputStream
 import java.util.concurrent.ConcurrentHashMap
 
+data class PlaylistImportResult(
+    val channelCount: Int,
+    val epgCount: Int,
+    val billedMessage: String = ""
+)
+
 class IptvRepository(
     private val context: Context,
     private val db: AppDatabase,
@@ -102,7 +108,7 @@ class IptvRepository(
         name: String,
         m3uUrl: String,
         manualXmltvUrl: String = ""
-    ): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+    ): Result<PlaylistImportResult> = withContext(Dispatchers.IO) {
         val cleanName = name.ifBlank {
             m3uUrl.substringAfterLast("/").substringBefore("?").ifBlank { "Playlist IPTV" }
         }
@@ -128,7 +134,7 @@ class IptvRepository(
         name: String,
         uri: Uri,
         manualXmltvUrl: String = ""
-    ): Result<Pair<Int, Int>> = withContext(Dispatchers.IO) {
+    ): Result<PlaylistImportResult> = withContext(Dispatchers.IO) {
         runCatching {
             val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 ?: error("Tidak dapat membaca berkas M3U")
@@ -146,6 +152,7 @@ class IptvRepository(
             val parsed = M3uParser.parse(ByteArrayInputStream(bytes), providerId)
             val allChannels = parsed.channels.toMutableList()
             val discoveredEpgUrls = linkedSetOf<String>().apply { addAll(parsed.epgUrls) }
+            val discoveredBilledMessages = linkedSetOf<String>().apply { addAll(parsed.billedMessages) }
 
             // Recursively load nested type="playlist" URLs
             val visited = mutableSetOf<String>()
@@ -155,7 +162,8 @@ class IptvRepository(
                 depth = 1,
                 visited = visited,
                 outChannels = allChannels,
-                outEpgUrls = discoveredEpgUrls
+                outEpgUrls = discoveredEpgUrls,
+                outBilledMessages = discoveredBilledMessages
             )
 
             val existingFavs = db.channelDao().getFavorites().map { it.streamUrl }.toSet()
@@ -185,16 +193,21 @@ class IptvRepository(
             epgUrlList.forEach { url ->
                 epgCount += importXmltvFromUrl(url).getOrDefault(0)
             }
-            entities.size to epgCount
+            PlaylistImportResult(
+                channelCount = entities.size,
+                epgCount = epgCount,
+                billedMessage = discoveredBilledMessages.joinToString("   •   ")
+            )
         }
     }
 
-    suspend fun refreshProvider(providerId: Long): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    suspend fun refreshProvider(providerId: Long): PlaylistImportResult = withContext(Dispatchers.IO) {
         val provider = db.providerDao().getAll().firstOrNull { it.id == providerId }
             ?: error("Penyedia tidak ditemukan")
 
         val allChannels = mutableListOf<Channel>()
         val discoveredEpgUrls = linkedSetOf<String>()
+        val discoveredBilledMessages = linkedSetOf<String>()
 
         if (provider.m3uUrl.startsWith("content://")) {
             val uri = Uri.parse(provider.m3uUrl)
@@ -202,13 +215,15 @@ class IptvRepository(
                 val parsed = M3uParser.parse(stream, providerId)
                 allChannels.addAll(parsed.channels)
                 discoveredEpgUrls.addAll(parsed.epgUrls)
+                discoveredBilledMessages.addAll(parsed.billedMessages)
                 loadNestedPlaylists(
                     refs = parsed.nestedPlaylists,
                     providerId = providerId,
                     depth = 1,
                     visited = mutableSetOf(provider.m3uUrl),
                     outChannels = allChannels,
-                    outEpgUrls = discoveredEpgUrls
+                    outEpgUrls = discoveredEpgUrls,
+                    outBilledMessages = discoveredBilledMessages
                 )
             }
         } else {
@@ -219,7 +234,8 @@ class IptvRepository(
                 depth = 0,
                 visited = visited,
                 outChannels = allChannels,
-                outEpgUrls = discoveredEpgUrls
+                outEpgUrls = discoveredEpgUrls,
+                outBilledMessages = discoveredBilledMessages
             )
         }
 
@@ -246,7 +262,11 @@ class IptvRepository(
         urlsToImport.forEach { url ->
             epgCount += importXmltvFromUrl(url).getOrDefault(0)
         }
-        entities.size to epgCount
+        PlaylistImportResult(
+            channelCount = entities.size,
+            epgCount = epgCount,
+            billedMessage = discoveredBilledMessages.joinToString("   •   ")
+        )
     }
 
     private fun executeGetWithFallback(
@@ -261,25 +281,33 @@ class IptvRepository(
             "VLC/3.0.20 LibVLC/3.0.20",
             "Lavf/60.16.100"
         ).distinct()
+        val clients = listOf(
+            okHttpClient,
+            com.example.player.HttpNetworkHelper.buildHttp11Client(okHttpClient)
+        )
         var lastResponse: okhttp3.Response? = null
-        for (idx in uaCandidates.indices) {
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .header("User-Agent", uaCandidates[idx])
-                .header("Accept", "*/*")
-                .get()
-            if (preferredReferer.isNotBlank()) {
-                reqBuilder.header("Referer", preferredReferer)
+        for (cIdx in clients.indices) {
+            val client = clients[cIdx]
+            for (idx in uaCandidates.indices) {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", uaCandidates[idx])
+                    .header("Accept", "*/*")
+                    .get()
+                if (preferredReferer.isNotBlank()) {
+                    reqBuilder.header("Referer", preferredReferer)
+                }
+                if (preferredOrigin.isNotBlank()) {
+                    reqBuilder.header("Origin", preferredOrigin)
+                }
+                val resp = client.newCall(reqBuilder.build()).execute()
+                val isLastTry = cIdx == clients.lastIndex && idx == uaCandidates.lastIndex
+                if (resp.isSuccessful || resp.code !in setOf(400, 401, 403, 406) || isLastTry) {
+                    return resp
+                }
+                lastResponse = resp
+                resp.close()
             }
-            if (preferredOrigin.isNotBlank()) {
-                reqBuilder.header("Origin", preferredOrigin)
-            }
-            val resp = okHttpClient.newCall(reqBuilder.build()).execute()
-            if (resp.isSuccessful || resp.code !in setOf(400, 401, 403, 406) || idx == uaCandidates.lastIndex) {
-                return resp
-            }
-            lastResponse = resp
-            resp.close()
         }
         return lastResponse ?: error("Gagal menghubungi $url")
     }
@@ -291,6 +319,7 @@ class IptvRepository(
         visited: MutableSet<String>,
         outChannels: MutableList<Channel>,
         outEpgUrls: MutableSet<String>,
+        outBilledMessages: MutableSet<String>,
         defaultGroupTitle: String = "",
         userAgent: String = "",
         referer: String = "",
@@ -310,6 +339,7 @@ class IptvRepository(
             )
             outChannels.addAll(parsed.channels)
             outEpgUrls.addAll(parsed.epgUrls)
+            outBilledMessages.addAll(parsed.billedMessages)
 
             loadNestedPlaylists(
                 refs = parsed.nestedPlaylists,
@@ -317,7 +347,8 @@ class IptvRepository(
                 depth = depth + 1,
                 visited = visited,
                 outChannels = outChannels,
-                outEpgUrls = outEpgUrls
+                outEpgUrls = outEpgUrls,
+                outBilledMessages = outBilledMessages
             )
         }
     }
@@ -328,7 +359,8 @@ class IptvRepository(
         depth: Int,
         visited: MutableSet<String>,
         outChannels: MutableList<Channel>,
-        outEpgUrls: MutableSet<String>
+        outEpgUrls: MutableSet<String>,
+        outBilledMessages: MutableSet<String>
     ) {
         if (depth > 4) return
         refs.forEach { ref ->
@@ -340,6 +372,7 @@ class IptvRepository(
                     visited = visited,
                     outChannels = outChannels,
                     outEpgUrls = outEpgUrls,
+                    outBilledMessages = outBilledMessages,
                     defaultGroupTitle = ref.groupTitle,
                     userAgent = ref.userAgent,
                     referer = ref.referer,

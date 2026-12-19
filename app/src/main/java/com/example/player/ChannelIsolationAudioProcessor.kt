@@ -32,7 +32,7 @@ class ChannelIsolationAudioProcessor : BaseAudioProcessor() {
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
-        if (remaining == 0) return
+        if (remaining <= 0) return
 
         val activeMode = mode
         if (activeMode == AudioChannelMode.STEREO || inputAudioFormat.channelCount != 2) {
@@ -42,7 +42,14 @@ class ChannelIsolationAudioProcessor : BaseAudioProcessor() {
             return
         }
 
-        val out = replaceOutputBuffer(remaining)
+        val frameBytes = if (inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT) 8 else 4
+        val usableBytes = (remaining / frameBytes) * frameBytes
+        if (usableBytes <= 0) {
+            inputBuffer.position(inputBuffer.limit())
+            return
+        }
+
+        val out = replaceOutputBuffer(usableBytes)
         when (inputAudioFormat.encoding) {
             C.ENCODING_PCM_16BIT -> {
                 while (inputBuffer.remaining() >= 4) {
@@ -65,6 +72,9 @@ class ChannelIsolationAudioProcessor : BaseAudioProcessor() {
             else -> {
                 out.put(inputBuffer)
             }
+        }
+        if (inputBuffer.hasRemaining()) {
+            inputBuffer.position(inputBuffer.limit())
         }
         out.flip()
     }

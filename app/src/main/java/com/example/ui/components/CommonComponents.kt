@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -17,18 +19,28 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
@@ -47,22 +59,31 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -676,5 +697,103 @@ fun formatBytes(bytes: Long): String {
         bytes >= 1_048_576 -> String.format("%.1f MB", bytes / 1_048_576.0)
         bytes >= 1024 -> "${bytes / 1024} KB"
         else -> "$bytes B"
+    }
+}
+
+@Composable
+fun BilledMessageRunningBanner(
+    noticeId: Long,
+    message: String,
+    useAmberAccent: Boolean,
+    onDismiss: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (message.isBlank()) return
+    val accent = if (useAmberAccent) AmberBright else SteelBright
+    val density = LocalDensity.current
+    var containerWidthPx by remember(noticeId) { mutableIntStateOf(0) }
+    var textWidthPx by remember(noticeId) { mutableIntStateOf(0) }
+    val offsetX = remember(noticeId) { Animatable(0f) }
+
+    LaunchedEffect(noticeId, message) {
+        val (containerW, textW) = snapshotFlow { containerWidthPx to textWidthPx }
+            .first { it.first > 0 && it.second > 0 }
+        repeat(2) { passIndex ->
+            offsetX.snapTo(containerW.toFloat())
+            val distancePx = (containerW + textW).toFloat().coerceAtLeast(1f)
+            val speedPxPerSec = with(density) { 95.dp.toPx() }.coerceAtLeast(120f)
+            val durationMs = ((distancePx / speedPxPerSec) * 1000f).toInt().coerceIn(4_000, 24_000)
+            offsetX.animateTo(
+                targetValue = -textW.toFloat(),
+                animationSpec = tween(durationMillis = durationMs, easing = LinearEasing)
+            )
+            if (passIndex == 0) {
+                delay(180L)
+            }
+        }
+        onDismiss(noticeId)
+    }
+
+    Surface(
+        color = SlateSurfaceElevated.copy(alpha = 0.95f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.65f)),
+        shape = RoundedCornerShape(10.dp),
+        shadowElevation = 8.dp,
+        modifier = modifier
+            .windowInsetsPadding(
+                WindowInsets.statusBars.union(
+                    WindowInsets.displayCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+            )
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .fillMaxWidth()
+            .testTag("billed_msg_running_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Campaign,
+                contentDescription = "Info Playlist",
+                tint = accent,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(28.dp)
+                    .clipToBounds()
+                    .onSizeChanged { containerWidthPx = it.width },
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = TextPrimary,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .wrapContentWidth(unbounded = true, align = Alignment.Start)
+                        .onSizeChanged { textWidthPx = it.width }
+                        .graphicsLayer { translationX = offsetX.value }
+                        .testTag("billed_msg_text")
+                )
+            }
+            IconButton(
+                onClick = { onDismiss(noticeId) },
+                modifier = Modifier.testTag("billed_msg_close_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Tutup pesan running text",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
     }
 }

@@ -73,6 +73,7 @@ import com.example.player.ManagedPlayerInstance
 import com.example.ui.MultiScreenLayout
 import com.example.ui.MultiScreenSlotState
 import com.example.ui.components.ChannelLogoBox
+import com.example.ui.components.WithSafeTextToolbar
 import com.example.ui.components.UnifiedPlayerSurface
 import com.example.ui.theme.AmberBright
 import com.example.ui.theme.AmberFocus
@@ -303,7 +304,8 @@ fun MultiScreenScreen(
                 if (allChannels.isEmpty()) {
                     Text("Belum ada saluran tersedia. Tambahkan playlist di Pengaturan -> Pemberi.")
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    WithSafeTextToolbar {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = channelQuery,
                             onValueChange = { channelQuery = it },
@@ -379,6 +381,7 @@ fun MultiScreenScreen(
                                 }
                             }
                         }
+                    }
                     }
                 }
             },

@@ -1062,4 +1062,641 @@ class IptvParserAndDrmTest {
         assertEquals("Siap (Play)", diagInfo.bufferStateLabel)
         assertEquals("Fallback SW: HW freeze > 4s", diagInfo.decoderFallbackReason)
     }
+
+    @Test
+    fun sourceBroadcastFps_extractsFromPtsTimelineAndVui_andFormatsStandardRates() {
+        assertEquals(25f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(25.0f), 0.001f)
+        assertEquals(29.97f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(29.97f), 0.001f)
+        assertEquals(30f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(30.0f), 0.001f)
+        assertEquals(50f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(50.0f), 0.001f)
+        assertEquals(59.97f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(59.97f), 0.001f)
+        assertEquals(59.94f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(59.94f), 0.001f)
+        assertEquals(60f, StreamMediaMetadataExtractor.snapSourceBroadcastFps(60.0f), 0.001f)
+
+        assertEquals("25", StreamTechInfo(frameRate = 25f).fpsBadge)
+        assertEquals("29.97", StreamTechInfo(frameRate = 29.97f).fpsBadge)
+        assertEquals("30", StreamTechInfo(frameRate = 30f).fpsBadge)
+        assertEquals("50", StreamTechInfo(frameRate = 50f).fpsBadge)
+        assertEquals("59.97", StreamTechInfo(frameRate = 59.97f).fpsBadge)
+        assertEquals("60", StreamTechInfo(frameRate = 60f).fpsBadge)
+        assertEquals("", StreamTechInfo(frameRate = 0f).fpsBadge)
+
+        // Verify H.264 1080i25 (50i) High Profile SPS with VUI timing_info_present_flag=1 (time_scale=50, num_units_in_tick=1 -> 25 fps, frame_mbs_only=0 interlaced)
+        // Build TS packet carrying PAT + PMT (0x1B video, 0x59 DVB sub) + H.264 SPS NALU
+        val bitList = mutableListOf<Int>()
+        fun pushBits(v: Int, n: Int) {
+            for (k in n - 1 downTo 0) bitList.add((v ushr k) and 1)
+        }
+        fun pushUe(v: Int) {
+            val code = v + 1
+            var len = 0
+            var tmp = code
+            while (tmp > 0) { len++; tmp = tmp ushr 1 }
+            repeat(len - 1) { bitList.add(0) }
+            pushBits(code, len)
+        }
+        // profile_idc=100 (High), constraint=0, level=40
+        pushBits(100, 8); pushBits(0, 8); pushBits(40, 8)
+        pushUe(0) // sps_id
+        pushUe(1) // chroma_format_idc = 4:2:0
+        pushUe(0) // bit_depth_luma_minus8 = 0 (8 bit)
+        pushUe(0) // bit_depth_chroma_minus8
+        pushBits(0, 1) // qpprime_y_zero_transform_bypass
+        pushBits(0, 1) // seq_scaling_matrix_present
+        pushUe(0) // log2_max_frame_num_minus4
+        pushUe(0) // pic_order_cnt_type
+        pushUe(0) // log2_max_poc_lsb_minus4
+        pushUe(2) // max_num_ref_frames
+        pushBits(0, 1) // gaps_in_frame_num
+        pushUe(119) // width = 120*16 = 1920
+        pushUe(33) // height/2
+        pushBits(0, 1) // frame_mbs_only_flag = 0 (interlaced)
+        pushBits(1, 1) // mb_adaptive_frame_field_flag = 1 (MBAFF)
+        pushBits(1, 1) // direct_8x8_inference
+        pushBits(0, 1) // frame_cropping
+        pushBits(1, 1) // vui_parameters_present_flag
+        pushBits(0, 1) // aspect_ratio_info_present
+        pushBits(0, 1) // overscan
+        pushBits(0, 1) // video_signal_type
+        pushBits(0, 1) // chroma_loc
+        pushBits(1, 1) // timing_info_present_flag
+        pushBits(1, 32) // num_units_in_tick = 1
+        pushBits(50, 32) // time_scale = 50 -> 50 / (2*1) = 25.0 fps
+        pushBits(1, 1) // fixed_frame_rate_flag
+        while (bitList.size % 8 != 0) bitList.add(0)
+        val spsRbsp = ByteArray(bitList.size / 8) { idx ->
+            var b = 0
+            for (j in 0 until 8) b = (b shl 1) or bitList[idx * 8 + j]
+            b.toByte()
+        }
+
+        fun makeTsPkt(pid: Int, pusi: Boolean, payload: ByteArray): ByteArray {
+            val pkt = ByteArray(188) { 0xFF.toByte() }
+            pkt[0] = 0x47
+            pkt[1] = ((if (pusi) 0x40 else 0x00) or ((pid ushr 8) and 0x1F)).toByte()
+            pkt[2] = (pid and 0xFF).toByte()
+            pkt[3] = 0x10
+            System.arraycopy(payload, 0, pkt, 4, minOf(184, payload.size))
+            return pkt
+        }
+        val pat = byteArrayOf(0x00, 0x00, 0xB0.toByte(), 0x0D, 0x00, 0x01, 0xC1.toByte(), 0x00, 0x00, 0x00, 0x01, 0xE1.toByte(), 0x00, 0, 0, 0, 0)
+        val pmt = byteArrayOf(
+            0x00, 0x02, 0xB0.toByte(), 0x20, 0x00, 0x01, 0xC1.toByte(), 0x00, 0x00, 0xE1.toByte(), 0x01, 0xF0.toByte(), 0x00,
+            0x1B, 0xE1.toByte(), 0x01, 0xF0.toByte(), 0x00,
+            0x59, 0xE1.toByte(), 0x03, 0xF0.toByte(), 0x00, // DVB Subtitle PID 0x0103
+            0x06, 0xE1.toByte(), 0x04, 0xF0.toByte(), 0x04, 0xFD.toByte(), 0x02, 0x00, 0x08, // ARIB STD-B24 PID 0x0104
+            0, 0, 0, 0
+        )
+        val pesSps = ByteArrayOutputStream().apply {
+            write(byteArrayOf(0x00, 0x00, 0x01, 0xE0.toByte(), 0x00, 0x00, 0x80.toByte(), 0x80.toByte(), 0x05, 0x21, 0x00, 0x0B, 0xBF.toByte(), 0x21))
+            write(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67))
+            write(spsRbsp)
+        }.toByteArray()
+        val ts = ByteArrayOutputStream().apply {
+            write(makeTsPkt(0x0000, true, pat))
+            write(makeTsPkt(0x0100, true, pmt))
+            write(makeTsPkt(0x0101, true, pesSps))
+        }.toByteArray()
+
+        val parsed = StreamMediaMetadataExtractor.parseTsSegment(ts)
+        assertEquals(25f, parsed.videoFrameRateFps ?: 0f, 0.01f)
+        assertEquals("Interlaced", parsed.videoScanType)
+        assertTrue(parsed.detectedSubtitleStandards.contains("DVB Subtitle"))
+        assertTrue(parsed.detectedSubtitleStandards.contains("ARIB STD-B24"))
+    }
+
+    @Test
+    fun broadcastSubtitleParsers_supportAribB24_aribB27_dvb_cea_and_ttmlImscEbuTtd() {
+        // 1. ARIB STD-B24 PES Data Group statement body with Alphanumeric text
+        val captionBody = byteArrayOf(
+            0x80.toByte(), 0xFF.toByte(), 0xF0.toByte(), // ARIB sync PES header (3 bytes)
+            0x04, // data_group_id = 1 (statement), version = 0
+            0x00, 0x00, // link_number, last_link_number
+            0x00, 0x16, // data_group_size = 22
+            0x00, // TMD = 00
+            0x00, 0x00, 0x12, // data_unit_loop_length = 18
+            0x1F, 0x20, 0x00, 0x00, 0x0D, // unit separator 0x1F, unit_param 0x20, size 13
+            0x1B, 0x28, 0x4A, // ESC ( J -> switch G0 to Alphanumeric
+            'W'.code.toByte(), 'E'.code.toByte(), 'P'.code.toByte(), 'L'.code.toByte(),
+            'A'.code.toByte(), 'Y'.code.toByte(), 'E'.code.toByte(), 'R'.code.toByte(),
+            'T'.code.toByte(), 'V'.code.toByte()
+        )
+        val decodedB24 = com.example.player.AribB24SubtitleParser.decodePesOrDataGroup(captionBody)
+        assertEquals(listOf("WEPLAYERTV"), decodedB24.lines)
+
+        // 2. ARIB STD-B27 / EBU-TT-D / IMSC 1.1 TTML normalization
+        val rawAribTtml = "\uFEFF" + """
+            <tt xmlns="http://www.w3.org/ns/ttml" arib:version="1.0">
+              <body><div><p begin="00:00:01.000" end="00:00:04.000" ebutts:multiRowAlign="center">Tes <arib:alt>Siaran</arib:alt></p></div></body>
+            </tt>
+        """.trimIndent()
+        val normalized = com.example.player.AribB27TtmlParser.normalizeTtmlBytes(
+            rawAribTtml.toByteArray(),
+            0,
+            rawAribTtml.toByteArray().size
+        ).toString(Charsets.UTF_8)
+        assertFalse(normalized.contains("arib:version"))
+        assertFalse(normalized.contains("ebutts:multiRowAlign"))
+        assertTrue(normalized.contains("Tes Siaran"))
+
+        // 3. Verify WePlayerSubtitleDecoderFactory & WePlayerTsPayloadReaderFactory descriptor matching
+        val decoderFactory = com.example.player.WePlayerSubtitleDecoderFactory()
+        val parserFactory = com.example.player.WePlayerSubtitleParserFactory()
+        val mimesToCheck = listOf(
+            MimeTypes.APPLICATION_DVBSUBS,
+            MimeTypes.APPLICATION_CEA608,
+            MimeTypes.APPLICATION_CEA708,
+            MimeTypes.APPLICATION_TTML,
+            com.example.player.WePlayerSubtitleMimeTypes.APPLICATION_ARIB_B24,
+            com.example.player.WePlayerSubtitleMimeTypes.APPLICATION_ARIB_TTML,
+            com.example.player.WePlayerSubtitleMimeTypes.APPLICATION_IMSC1,
+            com.example.player.WePlayerSubtitleMimeTypes.APPLICATION_EBUTTD
+        )
+        for (m in mimesToCheck) {
+            val fmt = androidx.media3.common.Format.Builder().setSampleMimeType(m).build()
+            assertTrue("Expected decoderFactory.supportsFormat($m)", decoderFactory.supportsFormat(fmt))
+        }
+        assertTrue(
+            parserFactory.supportsFormat(
+                androidx.media3.common.Format.Builder()
+                    .setSampleMimeType(com.example.player.WePlayerSubtitleMimeTypes.APPLICATION_ARIB_B24)
+                    .build()
+            )
+        )
+
+        val dvbDesc = byteArrayOf(
+            0x59, 0x08,
+            'i'.code.toByte(), 'n'.code.toByte(), 'd'.code.toByte(),
+            0x10, 0x00, 0x01, 0x00, 0x02
+        )
+        val parsedDvb = com.example.player.WePlayerTsPayloadReaderFactory.parseDvbSubtitleDescriptors(dvbDesc)
+        assertEquals(1, parsedDvb.size)
+        assertEquals("ind", parsedDvb[0].language)
+
+        val aribDesc = byteArrayOf(0xFD.toByte(), 0x02, 0x00, 0x08)
+        assertTrue(com.example.player.WePlayerTsPayloadReaderFactory.isAribB24Descriptor(aribDesc))
+    }
+
+    @Test
+    fun m3uChNumber_preservesExactAndDuplicateNumbersAcrossPlaylistsAndSortModes() {
+        val m3u1 = """
+            #EXTM3U
+            #EXTINF:-1 ch-number="1" group-title="Nasional",TVRI Nasional
+            https://example.com/tvri.m3u8
+            #EXTINF:-1 ch-number="1" group-title="Olahraga",TVRI Sport
+            https://example.com/tvri-sport.m3u8
+            #EXTINF:-1 ch-number="5" group-title="Swasta",RCTI
+            https://example.com/rcti.m3u8
+            #EXTINF:-1 ch-number="5" group-title="Swasta",RCTI Backup
+            https://example.com/rcti-b.m3u8
+            #EXTINF:-1 ch-number="12.1" group-title="Berita",CNN 12.1
+            https://example.com/cnn.m3u8
+            #EXTINF:-1 ch-number="007" group-title="Film",Cinema 007
+            https://example.com/007.m3u8
+            #EXTINF:-1 group-title="Umum",Tanpa Tag ChNumber
+            https://example.com/auto.m3u8
+        """.trimIndent()
+
+        val m3u2 = """
+            #EXTM3U
+            #EXTINF:-1 ch-number="5" group-title="Ekstra",Playlist 2 CH5
+            https://example.com/p2-5.m3u8
+            #EXTINF:-1 ch-number="1" group-title="Ekstra",Playlist 2 CH1
+            https://example.com/p2-1.m3u8
+        """.trimIndent()
+
+        val p1 = M3uParser.parse(ByteArrayInputStream(m3u1.toByteArray()), providerId = 1L)
+        val p2 = M3uParser.parse(ByteArrayInputStream(m3u2.toByteArray()), providerId = 2L)
+
+        assertEquals(listOf(1, 1, 5, 5, 12, 7, 13), p1.channels.map { it.channelNumber })
+        assertEquals(listOf("1", "1", "5", "5", "12.1", "007", "13"), p1.channels.map { it.channelNumberRaw })
+        assertTrue(p1.channels.dropLast(1).all { it.hasExplicitChNumber })
+        assertFalse(p1.channels.last().hasExplicitChNumber)
+
+        val providers = listOf(
+            Provider(id = 1L, name = "P1", m3uUrl = "https://example.com/1.m3u", isEnabled = true),
+            Provider(id = 2L, name = "P2", m3uUrl = "https://example.com/2.m3u", isEnabled = true)
+        )
+        val combined = p1.channels + p2.channels
+
+        for (mode in ChannelSortMode.entries) {
+            val sorted = sortAndNumberChannelsByPlaylist(combined, providers, mode)
+            val tvriNas = sorted.first { it.name == "TVRI Nasional" }
+            val tvriSport = sorted.first { it.name == "TVRI Sport" }
+            val rcti = sorted.first { it.name == "RCTI" }
+            val rctiBackup = sorted.first { it.name == "RCTI Backup" }
+            val cnn = sorted.first { it.name == "CNN 12.1" }
+            val c007 = sorted.first { it.name == "Cinema 007" }
+            val p2Ch5 = sorted.first { it.name == "Playlist 2 CH5" }
+            val p2Ch1 = sorted.first { it.name == "Playlist 2 CH1" }
+
+            assertEquals(1, tvriNas.channelNumber)
+            assertEquals(1, tvriSport.channelNumber)
+            assertEquals(5, rcti.channelNumber)
+            assertEquals(5, rctiBackup.channelNumber)
+            assertEquals(12, cnn.channelNumber)
+            assertEquals("12.1", cnn.channelNumberRaw)
+            assertEquals(7, c007.channelNumber)
+            assertEquals("007", c007.channelNumberRaw)
+            // Across playlists, explicit ch-number stays at its exact number (not thrown to 105 / 101)
+            assertEquals(5, p2Ch5.channelNumber)
+            assertEquals(1, p2Ch1.channelNumber)
+        }
+    }
+
+    @Test
+    fun avSyncAndFreezePreventionPolicy_coversExoAndLibVlcAcrossAllDecoders() {
+        // 1. ExoPlayer / BroadcastMediaCodecVideoRenderer tight real-time sync & anti-freeze rules
+        assertFalse(com.example.player.PlaybackSyncPolicy.shouldDropVideoOutputFrame(-25_000L, isLastBuffer = false))
+        assertTrue(com.example.player.PlaybackSyncPolicy.shouldDropVideoOutputFrame(-35_000L, isLastBuffer = false))
+        assertFalse(com.example.player.PlaybackSyncPolicy.shouldDropVideoOutputFrame(-80_000L, isLastBuffer = true))
+
+        assertFalse(com.example.player.PlaybackSyncPolicy.shouldDropVideoToKeyframe(-500_000L, isLastBuffer = false))
+        assertTrue(com.example.player.PlaybackSyncPolicy.shouldDropVideoToKeyframe(-1_600_000L, isLastBuffer = false))
+
+        assertFalse(com.example.player.PlaybackSyncPolicy.shouldForceRenderVideoFrame(-40_000L, 50_000L))
+        assertTrue(com.example.player.PlaybackSyncPolicy.shouldForceRenderVideoFrame(-40_000L, 85_000L))
+
+        // Catch both mid-stream freeze and 0-frame black freeze while audio plays
+        assertFalse(com.example.player.PlaybackSyncPolicy.isVideoFrozen(hasVideo = false, renderedFrames = 0, previousRenderedFrames = 0, zeroFrameReadySeconds = 5))
+        assertTrue(com.example.player.PlaybackSyncPolicy.isVideoFrozen(hasVideo = true, renderedFrames = 120, previousRenderedFrames = 120, zeroFrameReadySeconds = 0))
+        assertTrue(com.example.player.PlaybackSyncPolicy.isVideoFrozen(hasVideo = true, renderedFrames = 0, previousRenderedFrames = 0, zeroFrameReadySeconds = 3))
+
+        // Emulator detection matches AI Studio / Ranchu / Cuttlefish without false-positive on real TV boxes
+        assertTrue(com.example.player.PlaybackSyncPolicy.isEmulatorEnvironment(hardware = "ranchu", model = "sdk_gphone64_x86_64"))
+        assertTrue(com.example.player.PlaybackSyncPolicy.isEmulatorEnvironment(hardware = "cutf_cvm", model = "Cuttlefish x86_64"))
+        assertFalse(
+            com.example.player.PlaybackSyncPolicy.isEmulatorEnvironment(
+                fingerprint = "Amlogic/franklin/franklin:11/R/123:user/test-keys",
+                hardware = "amlogic",
+                model = "SEI700",
+                product = "franklin",
+                brand = "Amlogic",
+                device = "franklin",
+                manufacturer = "SEI Robotics"
+            )
+        )
+
+        // 2. Real-time StreamBufferSizeMode bounds for live latency minimization
+        assertTrue(StreamBufferSizeMode.NONE.liveTargetOffsetMs <= 1_000L)
+        assertTrue(StreamBufferSizeMode.DEFAULT.liveTargetOffsetMs <= 2_000L)
+        assertTrue(com.example.player.LibVlcPlayerAdapter.resolveCachingMs(StreamBufferSizeMode.NONE) <= 500)
+        assertTrue(com.example.player.LibVlcPlayerAdapter.resolveCachingMs(StreamBufferSizeMode.DEFAULT) <= 1_200)
+
+        // 3. LibVLC HW/SW resolution must obey SOFTWARE even when built-in HW toggle is true
+        assertFalse(com.example.player.LibVlcPlayerAdapter.resolveUseHardware(DecoderAccelerationMode.SOFTWARE, useDeviceBuiltInHardware = true))
+        assertTrue(com.example.player.LibVlcPlayerAdapter.resolveUseHardware(DecoderAccelerationMode.HARDWARE, useDeviceBuiltInHardware = false))
+        assertFalse(com.example.player.LibVlcPlayerAdapter.resolveUseHardware(DecoderAccelerationMode.HARDWARE_PLUS, useDeviceBuiltInHardware = true, forceSoftwareFallback = true))
+
+        // 4. LibVLC options must enforce real-time A/V clock sync with zero audio-desync
+        val hwOpts = com.example.player.LibVlcPlayerAdapter.buildLibVlcOptions(
+            cachingMs = 1_100,
+            userAgent = "WePlayer/1.0",
+            deinterlaceMode = DeinterlaceMode.AUTO,
+            useHw = true
+        )
+        assertTrue(hwOpts.contains("--clock-jitter=500"))
+        assertTrue(hwOpts.contains("--clock-synchro=-1"))
+        assertTrue(hwOpts.contains("--audio-desync=0"))
+        assertTrue(hwOpts.contains("--no-audio-time-stretch"))
+        assertTrue(hwOpts.contains("--avcodec-error-resilience=1"))
+        assertTrue(hwOpts.contains("--aout=android_audiotrack,opensles"))
+        assertTrue(hwOpts.contains("--drop-late-frames"))
+        assertTrue(hwOpts.contains("--skip-frames"))
+        assertFalse(hwOpts.any { it.contains("yadif2x") })
+        assertFalse(hwOpts.contains("--clock-jitter=0"))
+        assertFalse(hwOpts.contains("--clock-synchro=0"))
+
+        // 5. MP2 audio decoder snaps PTS immediately on discontinuity (>45ms drift)
+        assertEquals(1_020_000L, com.example.player.Mp2AudioDecoder.resolveNextPtsUs(pendingLen = 64, currentNextPtsUs = 1_020_000L, inputPtsUs = 1_000_000L))
+        assertEquals(2_500_000L, com.example.player.Mp2AudioDecoder.resolveNextPtsUs(pendingLen = 64, currentNextPtsUs = 1_020_000L, inputPtsUs = 2_500_000L))
+    }
+
+    @Test
+    fun http403RetryStrategy_andDrmSentinelGuard_preventLoopAndPreserveHeaders() {
+        val channelWithCustomHeaders = Channel(
+            id = "403_ch",
+            providerId = 1L,
+            channelNumber = 1,
+            channelNumberRaw = "1",
+            name = "Protected Live",
+            streamUrl = "https://cdn.example.com/live/stream.m3u8",
+            logoUrl = "",
+            onlineFallbackLogoUrl = "",
+            groupTitle = "TV",
+            tvgId = "",
+            tvgName = "Protected Live",
+            isRadio = false,
+            userAgent = "",
+            referer = "https://player.example.com/embed.html",
+            extraHeadersJson = """{"Origin":"https://player.example.com","Authorization":"Bearer tok123","Cookie":"sid=abc","X-Custom-Token":"xyz"}"""
+        )
+        val initialResolved = com.example.player.ResolvedStream(
+            resolvedUrl = channelWithCustomHeaders.streamUrl,
+            originalUrl = channelWithCustomHeaders.streamUrl,
+            mimeType = MimeTypes.APPLICATION_M3U8,
+            protocolLabel = "HLS (M3U8)",
+            headers = StreamResolver.buildHeaders(channelWithCustomHeaders, channelWithCustomHeaders.streamUrl)
+        )
+
+        val step1 = com.example.player.HttpRetryStrategy.nextPlanForHttpError(403, 0, channelWithCustomHeaders, initialResolved)
+        assertNotNull(step1)
+        assertEquals(com.example.player.HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION, step1!!.transportMode)
+        assertEquals("https://player.example.com/embed.html", step1.resolved.headers["Referer"])
+        assertEquals("https://player.example.com", step1.resolved.headers["Origin"])
+        assertEquals("Bearer tok123", step1.resolved.headers["Authorization"])
+        assertEquals("sid=abc", step1.resolved.headers["Cookie"])
+        assertEquals("xyz", step1.resolved.headers["X-Custom-Token"])
+
+        val step2 = com.example.player.HttpRetryStrategy.nextPlanForHttpError(403, step1.nextAttempt, channelWithCustomHeaders, step1.resolved)
+        assertNotNull(step2)
+        assertEquals(com.example.player.HttpRetryStrategy.VLC_UA, step2!!.resolved.headers["User-Agent"])
+        assertEquals("https://player.example.com/embed.html", step2.resolved.headers["Referer"])
+        assertEquals("https://player.example.com", step2.resolved.headers["Origin"])
+        assertEquals("Bearer tok123", step2.resolved.headers["Authorization"])
+        assertEquals("xyz", step2.resolved.headers["X-Custom-Token"])
+
+        val step3 = com.example.player.HttpRetryStrategy.nextPlanForHttpError(403, step2.nextAttempt, channelWithCustomHeaders, step2.resolved)
+        assertNotNull(step3)
+        assertEquals(com.example.player.HttpTransportMode.OKHTTP_HTTP_1_1, step3!!.transportMode)
+        assertTrue(step3.forceNoCookies)
+        assertEquals("https://player.example.com/embed.html", step3.resolved.headers["Referer"])
+        assertEquals("Bearer tok123", step3.resolved.headers["Authorization"])
+
+        val step4 = com.example.player.HttpRetryStrategy.nextPlanForHttpError(403, step3.nextAttempt, channelWithCustomHeaders, step3.resolved)
+        assertNotNull(step4)
+        assertEquals(com.example.player.HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION, step4!!.transportMode)
+        assertEquals("https://player.example.com/embed.html", step4.resolved.headers["Referer"])
+        assertEquals("https://player.example.com", step4.resolved.headers["Origin"])
+
+        val exhausted = com.example.player.HttpRetryStrategy.nextPlanForHttpError(403, step4.nextAttempt, channelWithCustomHeaders, step4.resolved)
+        assertEquals(null, exhausted)
+
+        // Fail-fast policy stops 6-second 403 internal spin and stops initial-403 auto-reconnect loop
+        assertTrue(com.example.player.HttpRetryStrategy.isFastFailLoadPolicyHttpCode(403))
+        assertTrue(com.example.player.HttpRetryStrategy.isFastFailLoadPolicyHttpCode(401))
+        assertFalse(
+            com.example.player.HttpRetryStrategy.shouldAutoReconnectOnError(
+                isLiveStream = true,
+                httpCode = 403,
+                hasReachedReadyThisLoad = false,
+                activeAutoReconnectCount = 0,
+                maxAutoReconnect = 3
+            )
+        )
+        assertTrue(
+            com.example.player.HttpRetryStrategy.shouldAutoReconnectOnError(
+                isLiveStream = true,
+                httpCode = 403,
+                hasReachedReadyThisLoad = true,
+                activeAutoReconnectCount = 0,
+                maxAutoReconnect = 3
+            )
+        )
+
+        // Explicit custom User-Agent channel keeps custom UA on HTTP/1.1 & DefaultHttpDataSource first
+        val customUaCh = channelWithCustomHeaders.copy(userAgent = "CustomOTT/2.1")
+        val customStep1 = com.example.player.HttpRetryStrategy.nextPlanForHttpError(403, 0, customUaCh, initialResolved)
+        assertNotNull(customStep1)
+        assertEquals("CustomOTT/2.1", customStep1!!.resolved.headers["User-Agent"])
+        assertEquals(com.example.player.HttpTransportMode.DEFAULT_HTTP_URL_CONNECTION, customStep1.transportMode)
+
+        // Sentinel DRM strings must not trigger MediaDrm / DrmHalHidl
+        val nonDrmCh = channelWithCustomHeaders.copy(licenseType = "none", licenseKey = "null")
+        assertEquals(null, ClearKeyDrmHelper.parseChannelDrm(nonDrmCh))
+        val zeroDrmCh = channelWithCustomHeaders.copy(licenseType = "0", licenseKey = "-")
+        assertEquals(null, ClearKeyDrmHelper.parseChannelDrm(zeroDrmCh))
+    }
+
+    @Test
+    fun m3uParser_ignoresTextNotLinkedToExtInfAndSortsByChNumberWithoutMixing() {
+        val m3u = """
+            #EXTM3U
+            Teks pembuka acak yang tidak terhubung ke EXTINF manapun
+            https://example.com/unlinked-stream.m3u8
+            playlist_tanpa_extinf.m3u
+
+            #EXTINF:-1 ch-number="10" group-title="Berita",Sepuluh NET
+            https://example.com/10.m3u8
+
+            Komentar liar di tengah playlist
+            Update saluran terbaru 2026
+
+            #EXTINF:-1 ch-number="2.10" group-title="Berita",Berita 2.10
+            https://example.com/2-10.m3u8
+            #EXTINF:-1 ch-number="2.2" group-title="Berita",Berita 2.2
+            https://example.com/2-2.m3u8
+            #EXTINF:-1 ch-number="2" group-title="Hiburan",GTV Dua
+            https://example.com/2.m3u8
+            #EXTINF:-1 group-title="Umum",Saluran Tanpa ChNumber A
+            https://example.com/auto-a.m3u8
+            #EXTINF:-1 ch-number="5" group-title="Olahraga",RCTI Lima
+            https://example.com/5a.m3u8
+            #EXTINF:-1 ch-number="5" group-title="Hiburan",RCTI Lima Backup
+            https://example.com/5b.m3u8
+            #EXTINF:-1,EXTINF tanpa URL berikutnya
+            Catatan biasa bukan URL stream
+
+            Teks penutup yang juga tidak terhubung dengan EXTINF
+        """.trimIndent()
+
+        val parsed = M3uParser.parse(ByteArrayInputStream(m3u.toByteArray()), providerId = 1L)
+
+        // Only the 7 valid #EXTINF + stream URL entries should exist; zero unlinked text/URLs
+        assertEquals(7, parsed.channels.size)
+        assertEquals(0, parsed.nestedPlaylists.size)
+        assertFalse(parsed.channels.any { it.streamUrl.contains("unlinked-stream") })
+        assertFalse(parsed.channels.any { it.name.contains("Teks") || it.name.contains("Komentar") || it.name.contains("Catatan") })
+
+        // Unnumbered "Saluran Tanpa ChNumber A" must NEVER steal ch-number="2" or "5" or "10"
+        val autoA = parsed.channels.first { it.name == "Saluran Tanpa ChNumber A" }
+        assertFalse(autoA.hasExplicitChNumber)
+        assertFalse(autoA.channelNumber in setOf(2, 5, 10))
+
+        val providers = listOf(
+            Provider(id = 1L, name = "Playlist 1", m3uUrl = "https://example.com/1.m3u", isEnabled = true)
+        )
+        val sorted = sortAndNumberChannelsByPlaylist(parsed.channels, providers, ChannelSortMode.CHANNEL_NUMBER)
+
+        // Strict numeric channel ordering: 2 -> 2.2 -> 2.10 -> 5 -> 5 -> 10 -> 11 (auto)
+        assertEquals(
+            listOf("2", "2.2", "2.10", "5", "5", "10", "11"),
+            sorted.map { it.channelNumberRaw }
+        )
+        assertEquals(
+            listOf("GTV Dua", "Berita 2.2", "Berita 2.10", "RCTI Lima", "RCTI Lima Backup", "Sepuluh NET", "Saluran Tanpa ChNumber A"),
+            sorted.map { it.name }
+        )
+
+        // Also ensure leading unnumbered channels never collide with later explicit ch-number tags
+        val m3uLeadingAuto = """
+            #EXTM3U
+            #EXTINF:-1,Auto Awal 1
+            https://example.com/a1.m3u8
+            #EXTINF:-1,Auto Awal 2
+            https://example.com/a2.m3u8
+            #EXTINF:-1 ch-number="1",Satu Eksplisit
+            https://example.com/e1.m3u8
+            #EXTINF:-1 ch-number="2",Dua Eksplisit
+            https://example.com/e2.m3u8
+        """.trimIndent()
+        val parsedLeading = M3uParser.parse(ByteArrayInputStream(m3uLeadingAuto.toByteArray()), providerId = 1L)
+        val sortedLeading = sortAndNumberChannelsByPlaylist(parsedLeading.channels, providers, ChannelSortMode.CHANNEL_NUMBER)
+        assertEquals(listOf(1, 2, 3, 4), sortedLeading.map { it.channelNumber })
+        assertEquals(
+            listOf("Satu Eksplisit", "Dua Eksplisit", "Auto Awal 1", "Auto Awal 2"),
+            sortedLeading.map { it.name }
+        )
+    }
+
+    @Test
+    fun sortAndNumberChannelsByPlaylist_reordersAfterAutoOffsetAndAvoidsExplicitChCollision() {
+        val providers = listOf(
+            Provider(id = 1L, name = "P1", m3uUrl = "https://example.com/p1.m3u", isEnabled = true),
+            Provider(id = 2L, name = "P2", m3uUrl = "https://example.com/p2.m3u", isEnabled = true)
+        )
+        val p1 = (1..100).map { idx ->
+            Channel(
+                id = "p1_$idx",
+                providerId = 1L,
+                channelNumber = idx,
+                channelNumberRaw = idx.toString(),
+                name = "P1 $idx",
+                streamUrl = "https://example.com/p1/$idx.m3u8",
+                logoUrl = "",
+                onlineFallbackLogoUrl = "",
+                groupTitle = "Umum",
+                tvgId = "",
+                tvgName = "P1 $idx",
+                isRadio = false,
+                hasExplicitChNumber = false
+            )
+        }
+        val p2 = listOf(
+            Channel(
+                id = "p2_auto",
+                providerId = 2L,
+                channelNumber = 1,
+                channelNumberRaw = "1",
+                name = "P2 Auto",
+                streamUrl = "https://example.com/p2/auto.m3u8",
+                logoUrl = "",
+                onlineFallbackLogoUrl = "",
+                groupTitle = "Umum",
+                tvgId = "",
+                tvgName = "P2 Auto",
+                isRadio = false,
+                hasExplicitChNumber = false
+            ),
+            Channel(
+                id = "p2_101",
+                providerId = 2L,
+                channelNumber = 101,
+                channelNumberRaw = "101",
+                name = "P2 Explicit 101",
+                streamUrl = "https://example.com/p2/101.m3u8",
+                logoUrl = "",
+                onlineFallbackLogoUrl = "",
+                groupTitle = "Umum",
+                tvgId = "",
+                tvgName = "P2 Explicit 101",
+                isRadio = false,
+                hasExplicitChNumber = true
+            ),
+            Channel(
+                id = "p2_5",
+                providerId = 2L,
+                channelNumber = 5,
+                channelNumberRaw = "5",
+                name = "P2 Explicit 5",
+                streamUrl = "https://example.com/p2/5.m3u8",
+                logoUrl = "",
+                onlineFallbackLogoUrl = "",
+                groupTitle = "Umum",
+                tvgId = "",
+                tvgName = "P2 Explicit 5",
+                isRadio = false,
+                hasExplicitChNumber = true
+            )
+        )
+
+        val sorted = sortAndNumberChannelsByPlaylist(p1 + p2, providers, ChannelSortMode.CHANNEL_NUMBER)
+        val p2Block = sorted.filter { it.providerId == 2L }
+
+        // P2 Explicit 5 stays at 5, P2 Explicit 101 stays at 101, P2 Auto skips 101 -> 102,
+        // and final order in P2 is strictly ascending: 5, 101, 102
+        assertEquals(listOf(5, 101, 102), p2Block.map { it.channelNumber })
+        assertEquals(listOf("P2 Explicit 5", "P2 Explicit 101", "P2 Auto"), p2Block.map { it.name })
+    }
+
+    @Test
+    fun m3uParser_supportsAllAllowedVlcOptTvgTypeChNumberUrlTvgAndBilledMsg() {
+        val m3u = """
+            #EXTM3U url-tvg="https://epg.example.com/guide.xml" billed-msg="Selamat datang! Playlist diperbarui."
+            #BILLED-MSG: Pemeliharaan selesai, semua saluran HD aktif.
+            Teks bebas tanpa EXTINF tetap diabaikan
+
+            #EXTINF:-1 tvg-id="gtv.id" tvg-logo="https://img.example.com/gtv.png" group-title="Nasional" ch-number="7" type="tv",GTV HD Digital
+            #EXTVLCOPT:http-referrer=https://player.example.com/live
+            #EXTVLCOPT:http-user-agent=WePlayerTest/1.2
+            #EXTVLCOPT:http-origin=https://player.example.com
+            https://cdn.example.com/gtv.m3u8
+
+            #EXTINF:-1 tvg-id="prambors.id" tvg-logo="https://img.example.com/prambors.png" group-title="Musik" ch-number="102" type="radio",Prambors FM
+            https://cdn.example.com/prambors.mp3
+
+            #EXTINF:-1 tvg-id="radioviz.id" group-title="Radio Visual" ch-number="8" type="tv",Radio Visual TV
+            https://cdn.example.com/radioviz.m3u8
+
+            #EXTINF:-1 group-title="Daerah" type="playlist",Daftar Daerah
+            https://cdn.example.com/daerah.m3u
+        """.trimIndent()
+
+        val parsed = M3uParser.parse(ByteArrayInputStream(m3u.toByteArray()), providerId = 1L)
+
+        // 1,2,3: EXTVLCOPT http-referrer, http-user-agent, http-origin + 4,5,6,7: tvg-id, tvg-logo, group-title, ch-number
+        assertEquals(3, parsed.channels.size)
+        val gtv = parsed.channels.first { it.name == "GTV HD Digital" }
+        assertEquals("https://player.example.com/live", gtv.referer)
+        assertEquals("WePlayerTest/1.2", gtv.userAgent)
+        assertEquals("https://player.example.com", M3uParser.parseFlatJsonHeaders(gtv.extraHeadersJson)["Origin"])
+        assertEquals("gtv.id", gtv.tvgId)
+        assertEquals("https://img.example.com/gtv.png", gtv.logoUrl)
+        assertEquals("Nasional", gtv.groupTitle)
+        assertEquals(7, gtv.channelNumber)
+        assertEquals("7", gtv.channelNumberRaw)
+        assertFalse(gtv.isRadio)
+
+        // 8: type="radio" -> Radio, type="tv" -> stays TV even when group/name contains "Radio", type="playlist" -> nested playlist
+        val radio = parsed.channels.first { it.name == "Prambors FM" }
+        assertTrue(radio.isRadio)
+        assertEquals(102, radio.channelNumber)
+
+        val radioVisualTv = parsed.channels.first { it.name == "Radio Visual TV" }
+        assertFalse(radioVisualTv.isRadio)
+        val sortedTvKept = sortAndNumberChannelsByPlaylist(
+            parsed.channels,
+            listOf(Provider(id = 1L, name = "P1", m3uUrl = "https://example.com/p1.m3u", isEnabled = true)),
+            ChannelSortMode.CHANNEL_NUMBER
+        )
+        assertFalse(sortedTvKept.first { it.name == "Radio Visual TV" }.isRadio)
+
+        assertEquals(1, parsed.nestedPlaylists.size)
+        assertEquals("https://cdn.example.com/daerah.m3u", parsed.nestedPlaylists[0].url)
+        assertEquals("Daerah", parsed.nestedPlaylists[0].groupTitle)
+
+        // 9: url-tvg
+        assertEquals(listOf("https://epg.example.com/guide.xml"), parsed.epgUrls)
+
+        // 10: billed-msg
+        assertEquals(
+            listOf(
+                "Selamat datang! Playlist diperbarui.",
+                "Pemeliharaan selesai, semua saluran HD aktif."
+            ),
+            parsed.billedMessages
+        )
+        assertTrue(parsed.billedMessage.contains("Selamat datang!"))
+        assertTrue(parsed.billedMessage.contains("semua saluran HD aktif"))
+    }
 }

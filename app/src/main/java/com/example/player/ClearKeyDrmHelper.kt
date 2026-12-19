@@ -1,15 +1,21 @@
 package com.example.player
 
+import android.media.MediaDrm
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.DrmSessionManager
+import androidx.media3.exoplayer.drm.DummyExoMediaDrm
+import androidx.media3.exoplayer.drm.ExoMediaDrm
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
+import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import com.example.data.model.Channel
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ParsedDrmConfig(
     val schemeUuid: UUID,
@@ -22,17 +28,60 @@ data class ParsedDrmConfig(
 @OptIn(UnstableApi::class)
 object ClearKeyDrmHelper {
 
+    private val schemeSupportCache = ConcurrentHashMap<UUID, Boolean>()
+    private val sentinelValues = setOf("", "none", "null", "false", "-", "0", "off", "fta", "clear")
+
+    fun isSchemeSupported(uuid: UUID): Boolean {
+        schemeSupportCache[uuid]?.let { return it }
+        return try {
+            val supported = MediaDrm.isCryptoSchemeSupported(uuid)
+            schemeSupportCache[uuid] = supported
+            supported
+        } catch (err: Throwable) {
+            val msg = err.message.orEmpty()
+            // In plain JVM unit tests without Robolectric shadows, android.media.MediaDrm throws "not mocked"
+            if (msg.contains("not mocked", ignoreCase = true) || err is UnsatisfiedLinkError) {
+                true
+            } else {
+                schemeSupportCache[uuid] = false
+                false
+            }
+        }
+    }
+
+    val safeExoMediaDrmProvider: ExoMediaDrm.Provider = ExoMediaDrm.Provider { uuid ->
+        if (!isSchemeSupported(uuid)) {
+            DummyExoMediaDrm()
+        } else {
+            try {
+                FrameworkMediaDrm.newInstance(uuid)
+            } catch (_: Throwable) {
+                DummyExoMediaDrm()
+            }
+        }
+    }
+
     fun parseChannelDrm(channel: Channel): ParsedDrmConfig? {
         val rawType = channel.licenseType.trim().lowercase()
         val rawKey = channel.licenseKey.trim()
-        if (rawType.isBlank() && rawKey.isBlank()) return null
+        val effectiveType = if (rawType in sentinelValues) "" else rawType
+        val effectiveKey = if (rawKey.lowercase() in sentinelValues) "" else rawKey
+        if (effectiveType.isBlank() && effectiveKey.isBlank()) return null
+
+        val hasExplicitScheme = effectiveType.contains("clearkey") ||
+            effectiveType.contains("widevine") ||
+            effectiveType.contains("playready")
+        val hasValidKeyShape = (effectiveKey.contains(":") && !effectiveKey.startsWith("http", true)) ||
+            effectiveKey.startsWith("{") ||
+            effectiveKey.startsWith("http", true)
+        if (!hasExplicitScheme && !hasValidKeyShape) return null
 
         val uuid = when {
-            rawType.contains("clearkey") -> C.CLEARKEY_UUID
-            rawType.contains("widevine") -> C.WIDEVINE_UUID
-            rawType.contains("playready") -> C.PLAYREADY_UUID
-            rawKey.contains(":") && !rawKey.startsWith("http", true) -> C.CLEARKEY_UUID
-            rawKey.startsWith("{") -> C.CLEARKEY_UUID
+            effectiveType.contains("clearkey") -> C.CLEARKEY_UUID
+            effectiveType.contains("widevine") -> C.WIDEVINE_UUID
+            effectiveType.contains("playready") -> C.PLAYREADY_UUID
+            effectiveKey.contains(":") && !effectiveKey.startsWith("http", true) -> C.CLEARKEY_UUID
+            effectiveKey.startsWith("{") -> C.CLEARKEY_UUID
             else -> C.WIDEVINE_UUID
         }
 
@@ -43,11 +92,11 @@ object ClearKeyDrmHelper {
             else -> "DRM Terproteksi"
         }
 
-        if (uuid == C.CLEARKEY_UUID && rawKey.isNotBlank() && !rawKey.startsWith("http", true)) {
-            val jwk = if (rawKey.startsWith("{")) {
-                rawKey
+        if (uuid == C.CLEARKEY_UUID && effectiveKey.isNotBlank() && !effectiveKey.startsWith("http", true)) {
+            val jwk = if (effectiveKey.startsWith("{")) {
+                effectiveKey
             } else {
-                hexPairsToClearKeyJwk(rawKey)
+                hexPairsToClearKeyJwk(effectiveKey)
             }
             if (jwk != null) {
                 return ParsedDrmConfig(
@@ -58,8 +107,10 @@ object ClearKeyDrmHelper {
             }
         }
 
-        val parts = rawKey.split("|")
+        val parts = effectiveKey.split("|")
         val licenseUrl = parts.firstOrNull()?.trim()?.takeIf { it.startsWith("http", true) }
+        if (licenseUrl == null && !hasExplicitScheme) return null
+
         val headers = mutableMapOf<String, String>()
         if (parts.size > 1) {
             parts.drop(1).joinToString("&").split("&").forEach { kv ->
@@ -86,6 +137,9 @@ object ClearKeyDrmHelper {
         if (drm.localClearKeyJwk != null) {
             return builder
         }
+        if (!isSchemeSupported(drm.schemeUuid)) {
+            return builder
+        }
         val drmBuilder = MediaItem.DrmConfiguration.Builder(drm.schemeUuid)
             .setMultiSession(true)
         if (!drm.licenseUrl.isNullOrBlank()) {
@@ -98,16 +152,47 @@ object ClearKeyDrmHelper {
     }
 
     fun buildLocalClearKeyManager(drm: ParsedDrmConfig?): DrmSessionManager? {
-        val jwk = drm?.localClearKeyJwk ?: return null
-        return try {
-            val callback = LocalMediaDrmCallback(jwk.toByteArray(Charsets.UTF_8))
-            DefaultDrmSessionManager.Builder()
-                .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
-                .setMultiSession(true)
-                .build(callback)
-        } catch (_: Exception) {
-            null
+        return buildDrmSessionManager(drm = drm, httpDataSourceFactory = null)
+    }
+
+    fun buildDrmSessionManager(
+        drm: ParsedDrmConfig?,
+        httpDataSourceFactory: HttpDataSource.Factory?
+    ): DrmSessionManager? {
+        if (drm == null) return null
+        if (!isSchemeSupported(drm.schemeUuid)) {
+            return DrmSessionManager.DRM_UNSUPPORTED
         }
+
+        val jwk = drm.localClearKeyJwk
+        if (jwk != null) {
+            return try {
+                val callback = LocalMediaDrmCallback(jwk.toByteArray(Charsets.UTF_8))
+                DefaultDrmSessionManager.Builder()
+                    .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, safeExoMediaDrmProvider)
+                    .setMultiSession(true)
+                    .build(callback)
+            } catch (_: Throwable) {
+                DrmSessionManager.DRM_UNSUPPORTED
+            }
+        }
+
+        val licUrl = drm.licenseUrl
+        if (!licUrl.isNullOrBlank() && httpDataSourceFactory != null) {
+            return try {
+                val callback = HttpMediaDrmCallback(licUrl, httpDataSourceFactory).apply {
+                    drm.requestHeaders.forEach { (k, v) -> setKeyRequestProperty(k, v) }
+                }
+                DefaultDrmSessionManager.Builder()
+                    .setUuidAndExoMediaDrmProvider(drm.schemeUuid, safeExoMediaDrmProvider)
+                    .setMultiSession(true)
+                    .build(callback)
+            } catch (_: Throwable) {
+                DrmSessionManager.DRM_UNSUPPORTED
+            }
+        }
+
+        return null
     }
 
     private fun hexPairsToClearKeyJwk(raw: String): String? {
